@@ -32,14 +32,18 @@ if SHAPE == 'rod':
     ROD_THICK = ROD_DIAMETER            # the side the fingers squeeze
 else:
     ## Flat cuboid, standing on its narrow edge: measure and enter the values here (m)
-    ROD_LENGTH = 0.41      # long side
-    ROD_HEIGHT = 0.05      # how tall it stands
-    ROD_THICK  = 0.025     # thickness, the side the fingers squeeze
+    ROD_LENGTH = 0.40      # long side
+    ROD_HEIGHT = 0.047      # how tall it stands
+    ROD_THICK  = 0.020    # thickness, the side the fingers squeeze
 
 CLOSED = ROD_THICK - 0.004            # a few mm less than the object - never 0!
-# DOWN = 0.115 - ROD_HEIGHT / 2         # fingertips from ~11.5 cm down to the object's mid-height
-ABOVE_TIP_HEIGHT = 0.115   # MEASURED fingertip height above the board at ABOVE_PICK (m)
-DOWN = ABOVE_TIP_HEIGHT - ROD_HEIGHT / 2 - 0.005   # stop 5 mm above mid-height
+
+# ---- Grip height ----------------------------------------------------------
+ABOVE_TIP_HEIGHT = 0.115   # fingertip height above the board at ABOVE_PICK (m)
+GRIP_FRACTION = 0.3 if SHAPE == 'box' else 0.5   # where the fingertips end, as part of the height
+GRIP_HEIGHT = max(ROD_HEIGHT * GRIP_FRACTION, 0.01)   # fingertips at least 1 cm above the board
+DOWN = ABOVE_TIP_HEIGHT - GRIP_HEIGHT # how far the gripper goes straight down
+
 # ---- Poses ----------------------------------------------------------------
 J6 = 1.57                  # gripper turned 90° -> fingers close across the object
 HOME       = [0.00, 0.00,  0.00, 0.00, 0.00, 0.00]
@@ -102,7 +106,9 @@ class RodPick(PickPlace):
         rod.header.frame_id = 'gripper_base'
         rod.id = 'rod'
         pose = Pose()
-        pose.position.z = FINGERTIP
+        # The object's middle is (ROD_HEIGHT/2 - GRIP_HEIGHT) above the fingertips,
+        # i.e. that much closer to the gripper along z.
+        pose.position.z = FINGERTIP - (ROD_HEIGHT / 2 - GRIP_HEIGHT)
         if SHAPE == 'rod':
             rod.primitives.append(SolidPrimitive(
                 type=SolidPrimitive.CYLINDER, dimensions=[ROD_LENGTH, ROD_DIAMETER / 2]))
