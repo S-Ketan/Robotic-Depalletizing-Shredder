@@ -29,6 +29,7 @@ setup(
                     'sequence_moveit = pick_place.sequence_moveit:main',
                     'rod_pick = pick_place.rod_pick:main',
                     'rod_tilt = pick_place.rod_tilt:main',
+                    'rod_insert = pick_place.rod_insert:main',
         ],
     },
 )
