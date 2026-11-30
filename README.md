@@ -46,10 +46,10 @@ source ~/.bashrc
 |---|---|---|
 | `piper` | arm model in RViz with joint sliders | looking at the model, finding poses by hand |
 | `piper_view` | arm model in RViz **without** sliders | `play`, `sequence` (simulation) |
-| `piper_moveit` | MoveIt with a simulated arm | `sequence_moveit`, `rod_pick`, `rod_tilt` (simulation) |
+| `piper_moveit` | MoveIt with a simulated arm | `sequence_moveit`, `rod_pick`, `rod_tilt`, `rod_insert` (simulation) |
 | `piper_can` | activates CAN (after every power-on or replug) | real arm |
 | `piper_real` | real-arm driver + RViz, 20 % speed | `play`, `sequence` (real arm) |
-| `piper_real_moveit` | real-arm driver + MoveIt, 20 % speed | `sequence_moveit`, `rod_pick`, `rod_tilt` (real arm) |
+| `piper_real_moveit` | real-arm driver + MoveIt, 20 % speed | `sequence_moveit`, `rod_pick`, `rod_tilt`, `rod_insert` (real arm) |
 | `piper_stop` | emergency stop | anytime on the real arm |
 
 Run only **one** launch shortcut and **one** program that moves the arm at a time.
@@ -63,7 +63,8 @@ Run only **one** launch shortcut and **one** program that moves the arm at a tim
 │       ├── sequence.py          pick-and-place with fixed joint poses
 │       ├── sequence_moveit.py   pick-and-place with MoveIt (straight-line moves)
 │       ├── rod_pick.py          Phase 3: pick an elongated object lying sideways
-│       └── rod_tilt.py          Phase 4: pick it, tilt it 45° around its middle, put it back
+│       ├── rod_tilt.py          Phase 4: pick it, tilt it 45° around its middle, put it back
+│       └── rod_insert.py        Phase 4+5: pick, tilt, insert it into the shredder opening, drop it
 ├── tools/               helper scripts for the real arm (run with: python3 tools/...)
 │   ├── arm_check.py
 │   ├── gripper_reset.py
@@ -80,8 +81,9 @@ Run only **one** launch shortcut and **one** program that moves the arm at a tim
 | `ros2 run pick_place play` | Move the arm step by step by typing commands (`2 0.1`, `g 0.05`, `set ...`, `home`, `q`). Shows joint values and gripper position. On the real arm it starts from the arm's current position. | `piper_view` | `piper_real` |
 | `ros2 run pick_place sequence` | Full pick-and-place sequence using fixed joint poses. | `piper_view` | `piper_real` |
 | `ros2 run pick_place sequence_moveit` | Pick-and-place planned by MoveIt: straight-line moves down/up at the object, table as collision object, `SETTLE` pause between steps. | `piper_moveit` | `piper_real_moveit` |
-| `ros2 run pick_place rod_pick` | Picks an elongated object lying sideways: gripper turned 90° (joint 6 = 1.57), object attached in MoveIt while carried, put down at the drop spot. Tested on the real arm with a 41 cm spirit level. | `piper_moveit` | `piper_real_moveit` |
+| `ros2 run pick_place rod_pick` | Picks an elongated object lying sideways: gripper turned 90° (joint 6 = 1.57), object attached in MoveIt while carried, put down at the drop spot. Tested on the real arm with a 40 cm spirit level. | `piper_moveit` | `piper_real_moveit` |
 | `ros2 run pick_place rod_tilt` | Picks the object like `rod_pick`, turns the gripper forward (object middle 25 cm above the board), rolls joint 6 by `TILT_DEG` so the object tilts around its middle, holds, then puts it back. Tested on the real arm. Uses the object settings from `rod_pick.py`. | `piper_moveit` | `piper_real_moveit` |
+| `ros2 run pick_place rod_insert` | Picks and turns the object like `rod_tilt`, turns the arm 90° right so it hangs beyond the table edge, tilts it by `TILT_DEG`, pushes it `PUSH` along its own axis through the (imaginary) shredder opening and releases it onto a cushion on the floor. The table edge and the opening are shown in MoveIt. Tested on the real arm (6/6 runs). | `piper_moveit` | `piper_real_moveit` |
 
 ### Main settings (top of each script)
 | Setting | Meaning |
@@ -94,7 +96,11 @@ Run only **one** launch shortcut and **one** program that moves the arm at a tim
 | `SHAPE` (`rod_pick.py`) | `'box'` (flat bar, e.g. spirit level) or `'rod'` (round rod) |
 | `ROD_LENGTH`, `ROD_HEIGHT`, `ROD_THICK` / `ROD_DIAMETER` | measured object size (m); `CLOSED` and `DOWN` are calculated from them |
 | `ROD_X`, `ROD_Y` | object centre on the board (m from the arm base) – must match the pick mark |
+| `GRIP_FRACTION` (`rod_pick.py`) | where the fingertips end on the object, as a part of its height (box: 0.3 = low grip); `DOWN` follows from it |
 | `TILT_DEG` (`rod_tilt.py`) | tilt angle; the sign decides which end goes down. Use `-45` (tested); `+45` drives joint 6 close to the end of its range |
+| `EDGE_Y` (`rod_insert.py`) | distance from the base centre to the table edge on the arm's right side (m); measure it, 0.23–0.25 works |
+| `PUSH` (`rod_insert.py`) | how far the object is pushed along its axis into the opening (m); 0.07 default, max ~0.08 (joint 5 limit) |
+| `OPENING_Z`, `OPENING_SIZE`, `SHOW_SHREDDER` (`rod_insert.py`) | height and size of the imaginary opening, and whether it is drawn in MoveIt; its position is calculated |
 
 ## Real arm: start-up order
 
@@ -145,6 +151,7 @@ These scripts talk to the arm directly over CAN using the pyAgxArm SDK. Run them
 | Joint 6 shows `stall` / `collision` / `overcurrent`, arm says `not enabled, cannot control` | Hold the gripper, `python3 tools/arm_check.py --reset`. Common causes: object not parallel/centred when gripping, joint 6 driven to the end of its range. Afterwards check that joint 6 is still aligned (gripper straight at 0 rad). |
 | Gripper visibly turned although joint 6 reads 0 | Joint 6 zero point shifted (happens after stalls). Recalibrate with `tools/set_joint_zero.py 6` (with approval), then `tools/j6_range_test.py`. |
 | `Straight line only possible for X %` at the object | Fingers or object would hit the board/object: check `DOWN` (measure the real fingertip height) and that the object is where `ROD_X, ROD_Y` say. |
+| Object turns in the gripper when lifted | `CLOSED` too wide: measure the object's thickness precisely (calipers) and set `ROD_THICK`; `CLOSED` is calculated 4 mm below it. Raising `gripper_default_effort` did not noticeably change the force. |
 
 ## Recovering a stuck real arm (MoveIt launch running)
 
@@ -155,7 +162,7 @@ These scripts talk to the arm directly over CAN using the pyAgxArm SDK. Run them
 
 ## Known limitations of our arm
 
-- **Wrist bend (joint 5, ±70°):** with the gripper pointing straight down, joint 5 is already at ~69°. A held object therefore cannot be tilted from that pose; `rod_tilt` turns the gripper forward first and tilts with joint 6.
+- **Wrist bend (joint 5, ±70°):** with the gripper pointing straight down, joint 5 is already at ~69°. A held object therefore cannot be tilted from that pose; `rod_tilt` turns the gripper forward first and tilts with joint 6. For the same reason the tilted object can only be pushed ~8 cm along its axis (`rod_insert`).
 - **Joint 6:** the weakest joint. Stalls can shift its zero point; when it is out of calibration, its real range no longer matches the model (a +45° tilt ran into the end of the range). Keep a witness mark across joint 6, check it after failed runs, and use `TILT_DEG = -45` (keeps joint 6 far from the end of its range).
 - **Long objects:** grip them at their balance point; rolling an off-centre object back up loads joint 6.
 
@@ -164,6 +171,7 @@ These scripts talk to the arm directly over CAN using the pyAgxArm SDK. Run them
 - **Gripper:** never close to 0 m with an object inside (overcurrent shutdown). Set `CLOSED` to the object width minus a few mm.
 - **Object placement:** the scripts go to fixed positions and don't detect the object. Mark the pick spot on the board and centre the object on it, otherwise the fingers can hit it.
 - **Long objects:** clear the swing area before the arm turns to the drop spot or tilts; place them exactly parallel and centred on the mark.
+- **`rod_insert`:** the object is dropped beyond the table edge: keep the cushion in place and nobody next to the table on the arm's right side.
 - Always test new code in **simulation first**, then on the real arm at low speed with `piper_stop` ready.
 
 More details, results and failure cases: [`docs/test_log.md`](docs/test_log.md).

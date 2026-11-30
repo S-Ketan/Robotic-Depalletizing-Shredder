@@ -17,7 +17,7 @@ Applied Robotics, WS 2026/27 · AgileX PiPER with AgileX gripper
 | Arm driver | `agx_arm_ros`, `ros2` branch |
 | Arm SDK | `pyAgxArm` |
 | Arm firmware | S-V1.6-5 (older than 1.8.5: teaching mode is not left automatically) |
-| Own code | `pick_place` package: `play.py`, `sequence.py`, `sequence_moveit.py`, `rod_pick.py`, `rod_tilt.py`; tools: `arm_check.py`, `gripper_reset.py`, `set_joint_zero.py`, `j6_range_test.py` |
+| Own code | `pick_place` package: `play.py`, `sequence.py`, `sequence_moveit.py`, `rod_pick.py`, `rod_tilt.py`, `rod_insert.py`; tools: `arm_check.py`, `gripper_reset.py`, `set_joint_zero.py`, `j6_range_test.py` |
 | Real-arm connection | USB-CAN adapter (Geschwister Schneider / gs_usb), `can0`, 1 Mbit/s |
 | Real-arm speed | `speed_percent = 20` (driver), `SPEED = 0.1` and `SETTLE` pause (MoveIt script) |
 
@@ -351,3 +351,60 @@ Common problems when installing or starting the software. Not test sessions, jus
 - Phase 5: move the tilted object along its axis into the opening (simulation first)
 - Camera (Intel RealSense): ask the professor whether it is expected or a bonus; if a teammate takes it on: time-boxed, checkpoint KW 51 (ArUco marker detection publishing `/object_pose`)
 - Paper outline (writing starts KW 50); video of the tilt
+
+---
+
+## Session 6 – 30.11.2026 – [SIM][REAL] Firm grip, Phase 4+5: insertion into the shredder opening
+
+### Setup
+- Object: aluminium spirit level, re-measured: **40 × 4.7 × 2.0 cm** (length × height × thickness) → `CLOSED = 1.6 cm`
+- Shredder set-up (our choice, the professor left it open): the arm stands on the table with the **table edge on its right side, 25 cm from the base centre**. The shredder is imaginary: its opening is just beyond the edge, 9 cm above the table top. The level is released there and falls onto a **cushion on the floor**.
+- Simulation: `piper_moveit`; real arm: `piper_real_moveit` (`speed_percent = 20`)
+- Scripts: `rod_pick.py`, `rod_tilt.py`, new `rod_insert.py` with default values (`EDGE_Y = 0.25`, `PUSH = 0.07`, `OPENING_Z = 0.09`, `OPENING_SIZE = 0.10`), `TILT_DEG = −45`
+
+### Tests
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 1 | `rod_pick` on the real arm: level held firmly when lifted | level stays upright in the gripper | ❌ → ✅ | level turned in the gripper when lifted (P1) |
+| 2 | Grip lower on the level (`GRIP_FRACTION`) | straight up after grasping | ❌ → ✅ | "Straight up" stopped at 0 % (P2) |
+| 3 | Stronger gripper (`gripper_default_effort:=3.0`) | higher gripping force | ⚠️ | parameter confirmed with `ros2 param get` (3.0), but measured force stayed ~0.7 (P1) |
+| 4 | Reachability of the insertion (arm model, offline calculation) | push the tilted level along its axis | ✅ | up to ~8 cm reachable, then joint 5 reaches its limit; lowering the forward pose instead is not reachable (see Learnings) |
+| 5 | `rod_insert` in simulation | pick, turn to the edge, tilt, insert, release, "Done!" | ✅ | level passes through the opening frame shown in RViz |
+| 6 | `rod_insert` on the real arm, 6 runs in a row | level inserted and dropped onto the cushion each time | ✅ | 6/6 successful; video recorded (on a phone, not uploaded yet) |
+
+**Milestone:** the full task works on the real arm: pick the elongated object, tilt it 45°, guide it into the (imaginary) shredder opening and release it (Phases 4 and 5 done, ~5 weeks ahead of plan).
+
+### Problems
+**P1 – Level turned in the gripper when lifted**
+- Observation: the level was picked up but rotated between the fingers; `/feedback/gripper_status` showed width 2.51 cm and force ~0.7–0.8 when closed
+- Tried: gripping lower on the level (P2), `gripper_default_effort:=3.0` on the driver launch (accepted, but the measured force did not change noticeably)
+- Cause: the object dimensions in `rod_pick.py` were slightly too large (41 × 5 × 2.5 cm), so `CLOSED` was too wide and the fingers barely squeezed
+- Fix: re-measured the level precisely (40 × 4.7 × 2.0 cm) → `CLOSED = 1.6 cm`; the grip is firm now
+
+**P2 – "Straight up" stopped at 0 % after gripping lower**
+- Cause: the object held in MoveIt was always placed as if it was gripped at its middle; with a lower grip the model object reached into the board
+- Fix: new settings `GRIP_FRACTION` / `GRIP_HEIGHT` in `rod_pick.py`; `DOWN` and the held object's position are calculated from them (`box`: fingertips end at 30 % of the height)
+
+### Code changes
+- `rod_pick.py`: `GRIP_FRACTION`, `GRIP_HEIGHT`; `DOWN` and the held object's offset depend on the grip height; new object dimensions
+- New `rod_insert.py` (reuses `rod_pick.py` and `rod_tilt.py`): pick → gripper forward → joint 1 turns −90° (level beyond the table edge) → tilt −45° → push `PUSH` along the level's axis, low end first → open the gripper → remove the object from MoveIt → pull out along the same line → home. The table edge and a thin frame around the opening are added to MoveIt; the opening position is calculated from the settings.
+
+### Learnings
+- Gripping force comes mostly from how far `CLOSED` is below the real thickness; measure the object precisely (calipers) rather than raising the effort parameter.
+- Pushing the tilted object along its own axis makes it pass the opening at one fixed point, like a letter into a letterbox, so the opening can be narrow.
+- With the gripper pointing forward, joint 5 limits the push to ~8 cm (we use 7 cm). Lowering the whole forward pose to go deeper is not reachable; the opening height is chosen to fit the arm instead.
+- Turning with joint 1 does not change reachability, so the insertion can be placed anywhere around the arm (here: beyond the table edge on the right).
+
+### Sim vs. real
+| Aspect | Simulation | Real arm |
+|---|---|---|
+| Gripping | no friction model, object never slips | object turns in the gripper unless `CLOSED` is clearly below the real thickness |
+| Release | object removed from MoveIt | level drops cleanly onto the cushion (6/6) |
+
+### Next steps
+- Repeat `rod_insert` to ~10 runs for a success rate; check joint 6 alignment every few runs
+- Placement tolerance test: shift/turn the level off the mark in small steps and note when the pick fails (argument for the camera)
+- Make the object position a run-time input (`x`, `y`, rotation) so a camera can supply it later
+- Camera: agree the interface with the teammate (`/object_pose`, `geometry_msgs/PoseStamped`, frame `base_link`)
+- Still open: measure joint 6's real upper limit, witness mark on joint 6, upload the videos
+- Paper: add the insertion method and results
