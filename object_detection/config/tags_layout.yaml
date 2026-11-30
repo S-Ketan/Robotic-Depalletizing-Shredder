@@ -1,0 +1,20 @@
+# Board B + tag A settings for tag_detector. Sizes/positions in metres.
+# position_in_arm_frame below = HOME TEST values (chips can as arm base, 2026-11-30).
+# Re-measure in the lab: centre of the arm base -> orange cross on board B.
+# Written by make_tags.py - sizes in metres. Edit the sizes after measuring the print!
+family: tag36h11
+board_b:
+  tag_size: 0.0600      # black square edge
+  # tag centres relative to the board centre (x = right on paper, y = up on paper)
+  tags:
+    - {id: 0, x: -0.0400, y: +0.0400}
+    - {id: 1, x: +0.0400, y: +0.0400}
+    - {id: 2, x: -0.0400, y: -0.0400}
+    - {id: 3, x: +0.0400, y: -0.0400}
+  # where the board centre is, measured from the arm base (fill in in the lab)
+  position_in_arm_frame: {x: 0.220, y: -0.115, yaw_deg: 0.0}
+tag_a:
+  id: 10
+  tag_size: 0.0400      # change to 0.0300 if you use the small one
+  height: 0.050       # tag A height above the table (m) = object height + card. null = estimate from tag size
+arm_frame: base_link

@@ -351,3 +351,44 @@ Common problems when installing or starting the software. Not test sessions, jus
 - Phase 5: move the tilted object along its axis into the opening (simulation first)
 - Camera (Intel RealSense): ask the professor whether it is expected or a bonus; if a teammate takes it on: time-boxed, checkpoint KW 51 (ArUco marker detection publishing `/object_pose`)
 - Paper outline (writing starts KW 50); video of the tilt
+
+---
+
+## Session 6 – 30.11.2026 – [SIM][CAMERA] Camera + AprilTags, camera-guided pick (home setup, no real arm)
+
+### Setup
+- Camera: Intel RealSense D435 (FW 5.17.3.10), `ros-humble-realsense2-camera`; only USB 2 available (cable) → 640×480 @ 15 fps
+- Tags: `tag36h11`, board B = 2×2 tags (IDs 0–3, 60 mm, 20 mm gap) printed as one piece; tag A = ID 10, 40 mm
+- Home mock-up of the arm: chips can = arm base, pen on top = arm x direction; board B at x 22.0 cm, y −11.5 cm from the can's centre
+- Camera held by hand (tests 3–6); simulated arm: `piper_moveit`
+- New package `object_detection` (`tag_detector`, `camera_pick`, `make_tags`)
+
+### Tests
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 1 | Detector on computer-generated images (60 random object poses) | object found, error < 1 cm | ⚠️ → ✅ | first version up to 1.9 cm off; with tag A intersected at its known height: max 4.8 mm / 1.5° (640×480), max 1.5 mm / 1.1° (1280×720) |
+| 2 | Detection rate of a 40 mm tag A at ~1 m (generated images) | > 95 % of frames | ⚠️ | 92 % at 640×480; 50 mm tag or 1280×720 ≈ 100 % |
+| 3 | Real camera, object measured with a ruler | camera ≈ ruler | ✅ | camera x 37.4 / y 8.7 cm, ruler 37 / 9 cm; 34 stable readings within ~1 mm although the camera was hand-held |
+| 4 | `camera_pick` (sim arm + generated camera images): (34, 6) cm 20°, (39, −9) cm −35°, (24, 12) cm 60° | arm above object, fingers across it | ✅ | 0 mm / ≤ 0.1° (sim); pick + point modes both "Done" |
+| 5 | `camera_pick` with the real camera, object turned 80° (along the pen) | refuse | ✅ | joint 6 would need 0.40 rad (< 0.6) → refused before moving |
+| 6 | `camera_pick --mode point` with the real camera, object at (37.6, 8.5) cm, 50° | sim arm points at the object | ✅ | "Done" |
+
+### Problems
+**P1 – Straight-line move to the object stopped at 50 %**
+- Cause: with the gripper pointing down at the `ABOVE_PICK` height, joint 5 reaches its ±70° limit beyond ~32 cm from the base (IK check: reachable up to 32 cm at tcp z 25.7 cm, up to 44 cm at grasp height)
+- Fix: `camera_pick` first goes down to 1.5 cm above the object's top, then moves sideways → reach ~40 cm
+
+**P2 – Tag A sometimes not detected**
+- Cause: at 640×480 (USB 2) a 40 mm tag ~1 m away is only ~25 px wide
+- Fix/workaround: `/object_pose` uses the median of 5 frames and tolerates short gaps; better: USB 3 cable or a 50 mm tag A
+
+### Learnings
+- Measuring one reference board once is enough; the camera position never has to be measured, and a moved camera does not matter.
+- A small tag's distance is the weakest part of its pose; intersecting its corners with the known height plane is much more accurate.
+- Objects must lie roughly across the arm's x direction (±55°) because of joint 6's hard stop.
+
+### Next steps
+- USB 3 cable for the D435; then `profile:=1280,720,15`
+- Lab: place board B, measure its centre from the arm base, update `config/tags_layout.yaml`
+- Decide where tag A sits on the spirit level so the card is not where the fingers close (probably off-centre + offset in the code)
+- First real-arm test: `camera_pick` in point mode, 20 % speed, `piper_stop` ready; check by eye that the fingers are across the object

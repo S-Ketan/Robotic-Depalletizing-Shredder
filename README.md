@@ -64,6 +64,14 @@ Run only **one** launch shortcut and **one** program that moves the arm at a tim
 │       ├── sequence_moveit.py   pick-and-place with MoveIt (straight-line moves)
 │       ├── rod_pick.py          Phase 3: pick an elongated object lying sideways
 │       └── rod_tilt.py          Phase 4: pick it, tilt it 45° around its middle, put it back
+├── object_detection/    ROS 2 package: camera + AprilTags (see "Camera" below)
+│   ├── object_detection/
+│   │   ├── tag_detector.py      finds board B + tag A, publishes /object_pose
+│   │   ├── camera_pick.py       picks the object where the camera sees it (uses rod_pick.py)
+│   │   └── make_tags.py         makes the printable tags
+│   ├── config/tags_layout.yaml  tag sizes + where board B lies (measure!)
+│   ├── launch/camera.launch.py  camera + tag_detector together
+│   └── tags/AprilTags_print.pdf print this (100 %, matte)
 ├── tools/               helper scripts for the real arm (run with: python3 tools/...)
 │   ├── arm_check.py
 │   ├── gripper_reset.py
@@ -95,6 +103,37 @@ Run only **one** launch shortcut and **one** program that moves the arm at a tim
 | `ROD_LENGTH`, `ROD_HEIGHT`, `ROD_THICK` / `ROD_DIAMETER` | measured object size (m); `CLOSED` and `DOWN` are calculated from them |
 | `ROD_X`, `ROD_Y` | object centre on the board (m from the arm base) – must match the pick mark |
 | `TILT_DEG` (`rod_tilt.py`) | tilt angle; the sign decides which end goes down. Use `-45` (tested); `+45` drives joint 6 close to the end of its range |
+
+## Camera (object detection)
+
+A fixed Intel RealSense D435 ("eye-to-hand", on a stand outside the arm's reach) finds the object, so it no longer has to lie exactly on the pick mark.
+
+**How it works:** two kinds of AprilTags (family `tag36h11`) are printed from `object_detection/tags/AprilTags_print.pdf`:
+- **Board B** (IDs 0–3, 60 mm, one piece glued flat on cardboard – don't cut the tags apart) lies flat on the table at a spot measured once from the arm base. Its orange x arrow points the same way as the arm's x (forward).
+- **Tag A** (ID 10, 40 mm) sits flat on top of the object, its arrow along the object's long side.
+
+The camera sees both. Object position = board B's measured position + (tag A relative to board B), so the camera's own position never has to be measured and it may even be moved. Tag A's position is found by intersecting the camera's line of sight with the known tag height (`tag_a.height`), which is much more accurate than estimating its distance from the tag size.
+
+**Setup:**
+1. Install once: `sudo apt install ros-humble-realsense2-camera ros-humble-realsense2-description` (OpenCV with ArUco/AprilTag support is already part of Ubuntu's `python3-opencv`).
+2. Print the PDF at 100 %, check the 100 mm bar, measure the black squares.
+3. Place board B, measure its orange cross from the centre of the arm base, and enter everything in `object_detection/config/tags_layout.yaml` (metres): `position_in_arm_frame` (x forward, y left), `tag_size` of both, `tag_a.height` (table → top of tag A).
+4. Camera ~55–70 cm above the table, ~60–70 cm from the pick area, tilted down; it must see board B and the object together.
+5. `colcon build --symlink-install` in `~/ros2_ws` (the `config/` file is then used straight from the repo).
+
+**Run:**
+```bash
+ros2 launch object_detection camera.launch.py          # camera + detector window
+ros2 run object_detection camera_pick                  # arm goes above the object and points (safe test)
+ros2 run object_detection camera_pick --mode pick      # grasp, lift, put back
+```
+`camera_pick` needs `piper_moveit` (simulation) or `piper_real_moveit` (real arm). The detector window shows `board B: 4/4 tags   tag A: yes` and the object position; `/object_pose` is only published when 5 frames agree within 5 mm (`STABLE`).
+
+**Limits found so far:**
+- Objects must lie roughly **across** the arm's forward direction (within about ±55°); otherwise joint 6 would hit its hard stop and `camera_pick` refuses.
+- Reach is about **20–40 cm** from the arm base: with the gripper pointing down, joint 5 hits its ±70° limit at the `ABOVE_PICK` height beyond ~32 cm, so `camera_pick` first goes down to just above the object and then moves sideways.
+- USB 2 cable: 640×480 only, a 40 mm tag A is found in ~92 % of frames from ~1 m. A USB 3 cable (`profile:=1280,720,15`) is more reliable and ~3× more accurate.
+- The object size in MoveIt comes from `rod_pick.py` (`SHAPE`, `ROD_*`); it must match the real object.
 
 ## Real arm: start-up order
 
