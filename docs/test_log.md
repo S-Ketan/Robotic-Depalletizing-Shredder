@@ -449,3 +449,47 @@ Common problems when installing or starting the software. Not test sessions, jus
 - Camera: agree the interface with the teammate (`/object_pose`, `geometry_msgs/PoseStamped`, frame `base_link`)
 - Still open: measure joint 6's real upper limit, witness mark on joint 6, upload the videos
 - Paper: add the insertion method and results
+
+---
+
+## Session 8 – 30.11.2026 – [SIM] Lab layout for the camera, camera-guided full task (`camera_insert`)
+
+### Setup
+- Real arm (earlier today): first camera test on the real arm – `camera_pick` point mode, USB 3, 1280×720, hand-held camera → arm pointed at the object ("Done!")
+- Lab measurements: arm's board 60 × 35 × 2 cm (long side along x), base in its middle, table 72 cm high (the board may later stand on the floor)
+- Goal: pick objects in front and to the left of the arm, on the board **or** on the table/floor around it, then insert them as `rod_insert`
+- Simulation: `piper_moveit` + a fake camera stream (generated images of the planned layout) + `tag_detector`
+
+### Tests
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 1 | Reach map (IK, gripper pointing down, self-collision on) at board height and 2 cm lower | reachable zone in front/left | ✅ | 12–43 cm on the board, 12–45 cm 2 cm lower (0–120°); right side limited by joint 1 (±150°) |
+| 2 | Camera position search (D435 colour 69°×42°, 1280×720) | sees board B + pick zone, outside arm + rod swing | ✅ | front to left (0–90°) covered from x 85, y +30 cm, 65 cm high; 0–120° not (too flat) |
+| 3 | Detector with two surfaces + grip offset (generated images, 10 frames each) | right surface, grip point < 5 mm | ✅ | rod on table front/left/front-left: max 1.4 mm / 0.4°; short object on the board: 0.4 mm |
+| 4 | Rod across the board edge / pointing into the board corner | refused | ✅ | "lies across the board edge" / "too close to the board edge" |
+| 5 | `camera_insert` – rod on the table in front (36, 8 cm), 10° | pick + tilt + insert + "Done!" | ✅ | |
+| 6 | `camera_insert` – rod on the table left (10, 32 cm), lying front–back | same | ✅ | |
+| 7 | `camera_pick --mode pick` – rod front-left (24, 27 cm), 48° | pick, put back | ❌ → ✅ | P1 |
+| 8 | Object 42 cm away | refused (reach 20–40 cm) | ✅ | |
+
+### Problems
+**P1 – "Putting it back down" stopped at 90 %**
+- Cause: with the real board/table in MoveIt, the held object's bottom touched the table model exactly (touching = collision)
+- Fix: release 8 mm above the surface (`PUT_DOWN`, like `rod_pick`'s 1 cm)
+
+**P2 – (real arm, Session 7) script hung at "Waiting for MoveIt"**
+- Cause: move_group "failed to send response to /apply_planning_scene (timeout)"; the helper waits forever
+- Fix: `camera_pick`/`camera_insert` give up after 90 s with a message (restart the script)
+
+### Code changes
+- `tag_detector`: tries both surface heights (board / table around it), checks tag, grip point and both ends lie on one surface ≥ 3 cm from the board edge; `/object_pose` = grip point (x, y), surface top (z), yaw; grip point shown in the window
+- `tags_layout.yaml`: `height_above_surface`, `grip_offset` (tag 10 cm from the middle), `object_length`, `surfaces`; tag A 50 mm; board B planned at (20, −9) cm
+- `camera_pick`: real board + lower table in MoveIt, heights from the surface, step lists reusable, MoveIt timeout
+- New `camera_insert`: camera pick + `rod_insert`'s alignment, tilt and insertion (team code unchanged)
+- `make_tags`: tag A 50 mm (+40 mm), placement instructions on page 2; layout drawing `docs/camera_layout.png`
+
+### Next steps
+- Lab: place board B at the front-right of the arm's board, measure it, enter it; print 50 mm tag A, stick it 10 cm from the level's middle
+- Camera on a stand at the planned spot; check all tags are seen from there
+- Real arm: `camera_pick` point → pick (spirit level on the table) → `camera_insert`
+- Later: several objects (one tag A ID each), picked one after another

@@ -69,6 +69,7 @@ Run only **one** launch shortcut and **one** program that moves the arm at a tim
 │   ├── object_detection/
 │   │   ├── tag_detector.py      finds board B + tag A, publishes /object_pose
 │   │   ├── camera_pick.py       picks the object where the camera sees it (uses rod_pick.py)
+│   │   ├── camera_insert.py     full task: camera pick + rod_insert's tilt and insertion
 │   │   └── make_tags.py         makes the printable tags
 │   ├── config/tags_layout.yaml  tag sizes + where board B lies (measure!)
 │   ├── launch/camera.launch.py  camera + tag_detector together
@@ -112,34 +113,41 @@ Run only **one** launch shortcut and **one** program that moves the arm at a tim
 
 ## Camera (object detection)
 
-A fixed Intel RealSense D435 ("eye-to-hand", on a stand outside the arm's reach) finds the object, so it no longer has to lie exactly on the pick mark.
+A fixed Intel RealSense D435 ("eye-to-hand", on a stand outside the arm's reach) finds the object, so it no longer has to lie on the pick mark. `camera_insert` then does the **full task** (pick → tilt → insert into the shredder, as `rod_insert`) from wherever the object lies.
 
 **How it works:** two kinds of AprilTags (family `tag36h11`) are printed from `object_detection/tags/AprilTags_print.pdf`:
-- **Board B** (IDs 0–3, 60 mm, one piece glued flat on cardboard – don't cut the tags apart) lies flat on the table at a spot measured once from the arm base. Its orange x arrow points the same way as the arm's x (forward).
-- **Tag A** (ID 10, 40 mm) sits flat on top of the object, its arrow along the object's long side.
+- **Board B** (IDs 0–3, 60 mm, one piece glued flat on cardboard – don't cut the tags apart) lies flat on the **arm's board, front-right corner** (planned centre x 20, y −9 cm), measured once from the arm base. Its orange x arrow points the same way as the arm's x (forward).
+- **Tag A** (ID 10, **50 mm**, on a small card) sits flat on top of the object **10 cm from its middle** (`grip_offset`), its arrow pointing to one end, so the card is not where the fingers close.
 
-The camera sees both. Object position = board B's measured position + (tag A relative to board B), so the camera's own position never has to be measured and it may even be moved. Tag A's position is found by intersecting the camera's line of sight with the known tag height (`tag_a.height`), which is much more accurate than estimating its distance from the tag size.
+The camera sees both. Object position = board B's measured position + (tag A relative to board B), so the camera's own position never has to be measured. Tag A's position comes from intersecting the camera's line of sight with the tag's known height. Objects may stand on the **arm's board** (z 0) or on the **table/floor around it** (2 cm lower): the detector tries both heights and keeps the one where the whole object (tag, middle and both ends) lies on that surface; objects lying across or within 3 cm of the board edge are refused.
+
+`/object_pose` (`geometry_msgs/PoseStamped`, frame `base_link`): x, y = the object's **grip point** (middle), z = **top of the surface** it stands on, yaw = tag A's rotation (the object lies along tag A's arrow).
+
+**Lab layout** (from the arm model, see [`docs/camera_layout.png`](docs/camera_layout.png)): arm's board 60 × 35 × 2 cm, base in the middle. Pick zone **front to left, 20–40 cm** from the base. A 40 cm rod can't lie fully on the 35 cm-wide board in that zone, so it goes on the table around the board (in front: x ≥ 31 cm so it doesn't cover board B). Camera ~**85 cm in front, 30 cm left, 65 cm above the arm's board**, aimed at the base (90 cm from the base = outside the arm + rod's swing). Shredder: unchanged (`rod_insert`, right side).
 
 **Setup:**
 1. Install once: `sudo apt install ros-humble-realsense2-camera ros-humble-realsense2-description` (OpenCV with ArUco/AprilTag support is already part of Ubuntu's `python3-opencv`).
 2. Print the PDF at 100 %, check the 100 mm bar, measure the black squares.
-3. Place board B, measure its orange cross from the centre of the arm base, and enter everything in `object_detection/config/tags_layout.yaml` (metres): `position_in_arm_frame` (x forward, y left), `tag_size` of both, `tag_a.height` (table → top of tag A).
-4. Camera ~55–70 cm above the table, ~60–70 cm from the pick area, tilted down; it must see board B and the object together.
+3. Place board B and tag A, measure, and enter everything in `object_detection/config/tags_layout.yaml` (metres): `board_b.position_in_arm_frame` (x forward, y left), both `tag_size`s, `tag_a.height_above_surface` (object height + card), `tag_a.grip_offset`, `tag_a.object_length`, and `surfaces` (board size/position, `around_z` = −board thickness).
+4. Camera as in the lab layout; it must see board B and the whole pick zone.
 5. `colcon build --symlink-install` in `~/ros2_ws` (the `config/` file is then used straight from the repo).
 
 **Run:**
 ```bash
-ros2 launch object_detection camera.launch.py          # camera + detector window
+ros2 launch object_detection camera.launch.py profile:=1280,720,15   # camera + detector window (USB 3)
 ros2 run object_detection camera_pick                  # arm goes above the object and points (safe test)
 ros2 run object_detection camera_pick --mode pick      # grasp, lift, put back
+ros2 run object_detection camera_insert                # full task: pick where the camera sees it, insert into the shredder
 ```
-`camera_pick` needs `piper_moveit` (simulation) or `piper_real_moveit` (real arm). The detector window shows `board B: 4/4 tags   tag A: yes` and the object position; `/object_pose` is only published when 5 frames agree within 5 mm (`STABLE`).
+They need `piper_moveit` (simulation) or `piper_real_moveit` (real arm). The detector window shows `board B: 4/4 tags   tag A: yes`, the object position, the surface (`on board` / `on table`) and a yellow circle at the grip point; `/object_pose` is only published when 5 frames agree within 5 mm (`STABLE`). If MoveIt does not answer within 90 s the scripts stop with a message instead of hanging (restart them).
 
 **Limits found so far:**
-- Objects must lie roughly **across** the arm's forward direction (within about ±55°); otherwise joint 6 would hit its hard stop and `camera_pick` refuses.
-- Reach is about **20–40 cm** from the arm base: with the gripper pointing down, joint 5 hits its ±70° limit at the `ABOVE_PICK` height beyond ~32 cm, so `camera_pick` first goes down to just above the object and then moves sideways.
-- USB 2 cable: 640×480 only, a 40 mm tag A is found in ~92 % of frames from ~1 m. A USB 3 cable (`profile:=1280,720,15`) is more reliable and ~3× more accurate.
-- The object size in MoveIt comes from `rod_pick.py` (`SHAPE`, `ROD_*`); it must match the real object.
+- Objects must lie roughly **across** the line from the arm base to the object (within about ±55°); otherwise joint 6 would hit its hard stop and the scripts refuse.
+- Reach is about **20–40 cm** from the arm base (IK check: 12–43 cm on the board, 12–45 cm 2 cm lower, 0–120°): with the gripper pointing down, joint 5 hits its ±70° limit at the `ABOVE_PICK` height beyond ~32 cm, so the scripts first go down to just above the object and then move sideways.
+- One camera in front covers front to left (0–90°); objects behind-left are seen too flat.
+- A 40 mm tag A is only ~27 px wide at the far corners at 1280×720 → use 50 mm. USB 2 (640×480) works but is less reliable.
+- The object size in MoveIt and the grip height come from `rod_pick.py` (`SHAPE`, `ROD_*`, `GRIP_FRACTION`); the shredder set-up from `rod_insert.py`.
+- One object (one tag A ID) at a time for now.
 
 ## Real arm: start-up order
 

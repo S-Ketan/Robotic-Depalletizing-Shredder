@@ -25,6 +25,7 @@ setup(
         'console_scripts': [
             'tag_detector = object_detection.tag_detector:main',
             'camera_pick = object_detection.camera_pick:main',
+            'camera_insert = object_detection.camera_insert:main',
             'make_tags = object_detection.make_tags:main',
         ],
     },

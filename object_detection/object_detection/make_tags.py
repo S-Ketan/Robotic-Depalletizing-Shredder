@@ -27,8 +27,9 @@ BOARD_GAP = 20.0                         # white space between neighbouring tags
 
 # Tag A: on the object
 OBJECT_ID = 10
-OBJECT_TAG = 40.0                        # main size (mm)
-OBJECT_TAG_SMALL = 30.0                  # smaller alternative for narrow objects (mm)
+OBJECT_TAG = 50.0                        # main size (mm) - recommended for the lab camera distance
+OBJECT_TAG_SMALL = 40.0                  # smaller alternative (mm)
+GRIP_OFFSET = 100                        # tag centre -> object's middle (mm), must match grip_offset
 
 OUT = sys.argv[sys.argv.index('--out') + 1] if '--out' in sys.argv else os.getcwd()
 PDF = os.path.join(OUT, 'AprilTags_print.pdf')
@@ -151,8 +152,9 @@ def main():
     c.drawString(20 * mm, (H - 20) * mm, f'Tag A - on the object (tag36h11, ID {OBJECT_ID})')
     text_block(c, 20, H - 28, [
         'Use ONE of these two tags (same ID - never put both in front of the camera at the same time).',
-        'Stick it flat on the top of the object, centred between the gripper fingers if possible.',
-        'If the object is narrower than the tag, glue the tag on a small stiff card and fix the card on top.',
+        'Glue it on a small stiff card and fix the card FLAT on top of the object, NOT in the middle:',
+        f'its arrow points to one END of the object, the tag centre {GRIP_OFFSET} mm from the object\'s middle',
+        '(the gripper closes on the middle - the card must not be there). Set grip_offset to match.',
     ])
     for i, size in enumerate((OBJECT_TAG, OBJECT_TAG_SMALL)):
         bx = 45 + i * 85
@@ -194,11 +196,17 @@ def main():
         for tid, x, y in layout:
             f.write(f'    - {{id: {tid}, x: {x / 1000:+.4f}, y: {y / 1000:+.4f}}}\n')
         f.write('  # where the board centre is, measured from the arm base (fill in in the lab)\n')
-        f.write('  position_in_arm_frame: {x: 0.200, y: -0.250, yaw_deg: 0.0}\n')
+        f.write('  position_in_arm_frame: {x: 0.200, y: -0.090, z: 0.0, yaw_deg: 0.0}\n')
         f.write('tag_a:\n')
         f.write(f'  id: {OBJECT_ID}\n')
         f.write(f'  tag_size: {OBJECT_TAG / 1000:.4f}      # change to {OBJECT_TAG_SMALL / 1000:.4f} if you use the small one\n')
-        f.write('  height: 0.050       # tag A height above the table (m) = object height + card. null = estimate from tag size\n')
+        f.write('  height_above_surface: 0.048   # object height + card\n')
+        f.write(f'  grip_offset: {GRIP_OFFSET / 1000:.3f}   # tag centre -> object middle, along the arrow\n')
+        f.write('  object_length: 0.40\n')
+        f.write('surfaces:\n')
+        f.write('  board: {x_min: -0.30, x_max: 0.30, y_min: -0.175, y_max: 0.175, z: 0.0}\n')
+        f.write('  around_z: -0.02\n')
+        f.write('  edge_margin: 0.03\n')
         f.write('arm_frame: base_link\n')
     print('Wrote', YAML)
 

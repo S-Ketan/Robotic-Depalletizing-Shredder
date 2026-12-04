@@ -2,7 +2,9 @@
 """Find board B and tag A in the RealSense image and publish where the object is.
 
 Output:  /object_pose  (geometry_msgs/PoseStamped, frame 'base_link' = the arm's base)
-         x, y, z in metres from the arm base, rotation (yaw) around the vertical axis.
+         x, y = the object's GRIP POINT (its middle) in metres from the arm base,
+         z    = top of the surface the object stands on (0 = arm's board, -0.02 = table around it),
+         rotation (yaw) of tag A around the vertical axis (the object lies along tag A's arrow).
 
 How it works:
   1. The camera sees board B (tags 0-3). We know where board B lies relative to the arm
@@ -79,19 +81,56 @@ class Locator:
                                     [0, 0, 1]]
         self.T_arm_board[:3, 3] = [p['x'], p['y'], p.get('z', 0.0)]
 
-        self.a_id = int(cfg['tag_a']['id'])
-        self.a_size = float(cfg['tag_a']['tag_size'])
-        # Height of tag A above the table (= top of the object). If known, the tag's position is found by
-        # intersecting the camera's line of sight with that height - much more accurate than guessing
-        # the distance from the tag's size in the image. null/missing = use the tag's own 3D estimate.
-        self.a_height = cfg['tag_a'].get('height')
+        a = cfg['tag_a']
+        self.a_id = int(a['id'])
+        self.a_size = float(a['tag_size'])
+        # Tag A sits grip_offset behind its arrow from the grip point (the object's middle).
+        self.grip_offset = float(a.get('grip_offset', 0.0))
+        self.obj_len = float(a.get('object_length', 0.0))
+        # The tag's position is found by intersecting the camera's line of sight with the known
+        # height of the tag - much more accurate than guessing the distance from the tag's size.
+        # Objects can stand on the arm's board or on the lower surface around it, so both
+        # heights are tried and the one where the whole object lies on that surface wins.
+        s = cfg.get('surfaces')
+        self.board_rect = None
+        self.margin = 0.0
+        if s and a.get('height_above_surface') is not None:
+            self.h_above = float(a['height_above_surface'])
+            self.board_rect = s['board']
+            self.margin = float(s.get('edge_margin', 0.03))
+            self.surfaces = [('board', float(s['board'].get('z', 0.0))), ('table', float(s['around_z']))]
+        elif a.get('height') is not None:          # old settings: one surface, tag at a fixed height
+            self.h_above = float(a['height'])
+            self.surfaces = [('table', 0.0)]
+        else:                                      # no height known: use the tag's own 3D estimate
+            self.h_above = None
+            self.surfaces = None
+
+    def classify(self, x, y):
+        """'board', 'table' or 'edge' (too close to the board's edge) for a point on the table."""
+        r = self.board_rect
+        if r is None:
+            return 'table'
+        m = self.margin
+        if r['x_min'] + m <= x <= r['x_max'] - m and r['y_min'] + m <= y <= r['y_max'] - m:
+            return 'board'
+        if x < r['x_min'] - m or x > r['x_max'] + m or y < r['y_min'] - m or y > r['y_max'] + m:
+            return 'table'
+        return 'edge'
+
+    def object_points(self, T_tag):
+        """Tag centre, grip point and both ends of the object (x, y) from tag A's pose."""
+        c, u = T_tag[:2, 3], T_tag[:2, 1]          # tag centre, direction of the tag's arrow
+        grip = c - self.grip_offset * u
+        half = self.obj_len / 2 * u
+        return c, grip, grip + half, grip - half
 
     def locate(self, bgr, K, D):
         """Returns a dict: what was seen, and (if both seen) the object pose in arm coordinates."""
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dict, parameters=self.params)
         res = {'corners': corners, 'ids': ids, 'board_tags': 0, 'tag_a': False,
-               'T_cam_board': None, 'T_cam_a': None, 'pose': None}
+               'T_cam_board': None, 'T_cam_a': None, 'pose': None, 'problem': None}
         if ids is None:
             return res
         flat = ids.flatten().tolist()
@@ -110,20 +149,37 @@ class Locator:
             res['T_cam_a'] = make_T(rv[0], tv[0])
 
         if res['T_cam_board'] is not None and res['T_cam_a'] is not None:
-            T_arm_a = self.T_arm_board @ np.linalg.inv(res['T_cam_board']) @ res['T_cam_a']
-            if self.a_height is not None:
-                T_arm_a = self._on_plane(corners[flat.index(self.a_id)], res['T_cam_board'], K, D)
-            x_axis = T_arm_a[:3, 0]
-            res['pose'] = {
-                'x': float(T_arm_a[0, 3]), 'y': float(T_arm_a[1, 3]), 'z': float(T_arm_a[2, 3]),
-                'yaw_deg': math.degrees(math.atan2(x_axis[1], x_axis[0])),
-                # how far the tag is from lying flat (should be small; large = tag bent or wrong pose)
-                'tilt_deg': math.degrees(math.acos(max(-1.0, min(1.0, T_arm_a[2, 2])))),
-                'T': T_arm_a,
-            }
+            T_3d = self.T_arm_board @ np.linalg.inv(res['T_cam_board']) @ res['T_cam_a']
+            # how far the tag is from lying flat (should be small; large = tag bent or wrong pose)
+            tilt = math.degrees(math.acos(max(-1.0, min(1.0, T_3d[2, 2]))))
+            if self.surfaces is None:
+                found = ('?', 0.0, T_3d)
+            else:
+                found, across = None, False
+                for name, z in self.surfaces:
+                    T = self._on_plane(corners[flat.index(self.a_id)], res['T_cam_board'], K, D,
+                                       z + self.h_above)
+                    kinds = {self.classify(px, py) for px, py in self.object_points(T)}
+                    across |= {'board', 'table'} <= kinds
+                    if kinds == {name}:
+                        found = (name, z, T)
+                        break
+                if found is None:
+                    res['problem'] = ('object lies across the board edge - put it fully on one surface' if across
+                                      else 'object too close to the board edge (keep 3 cm away)')
+            if found is not None:
+                name, z, T = found
+                _, grip, _, _ = self.object_points(T)
+                x_axis = T[:3, 0]
+                res['pose'] = {
+                    # x, y = grip point (object's middle), z = top of the surface it stands on
+                    'x': float(grip[0]), 'y': float(grip[1]), 'z': float(z),
+                    'yaw_deg': math.degrees(math.atan2(x_axis[1], x_axis[0])),
+                    'tilt_deg': tilt, 'surface': name, 'T': T,
+                }
         return res
 
-    def _on_plane(self, tag_corners, T_cam_board, K, D):
+    def _on_plane(self, tag_corners, T_cam_board, K, D, height):
         """Tag A pose from its 4 corners, each intersected with the plane z = height (arm frame)."""
         T_arm_cam = self.T_arm_board @ np.linalg.inv(T_cam_board)
         rays = cv2.undistortPoints(tag_corners.reshape(-1, 1, 2).astype(np.float64), K, D).reshape(-1, 2)
@@ -131,7 +187,7 @@ class Locator:
         pts = []
         for u, v in rays:
             d = T_arm_cam[:3, :3] @ np.array([u, v, 1.0])
-            s = (self.a_height - origin[2]) / d[2]
+            s = (height - origin[2]) / d[2]
             pts.append(origin + s * d)
         tl, tr, br, bl = pts                          # OpenCV corner order
         x_axis = (tr - tl) + (br - bl)
@@ -153,6 +209,15 @@ class Locator:
             if T is not None:
                 rvec, _ = cv2.Rodrigues(T[:3, :3])
                 cv2.drawFrameAxes(out, K, D, rvec, T[:3, 3], length)
+        if res['pose'] is not None and res['T_cam_board'] is not None and self.h_above is not None:
+            # mark the grip point (object's middle) with a circle
+            T_cam_arm = res['T_cam_board'] @ np.linalg.inv(self.T_arm_board)
+            p = res['pose']
+            P = T_cam_arm @ np.array([p['x'], p['y'], p['z'] + self.h_above, 1.0])
+            uv, _ = cv2.projectPoints(P[:3].reshape(1, 3), np.zeros(3), np.zeros(3), K, D)
+            u, v = (int(round(c)) for c in uv.ravel())
+            cv2.circle(out, (u, v), 9, (0, 255, 255), 2)
+            cv2.putText(out, 'grip', (u + 11, v + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
         for i, (line, colour) in enumerate(text_lines):
             cv2.putText(out, line, (10, 24 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
             cv2.putText(out, line, (10, 24 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 1)
@@ -227,12 +292,16 @@ def ros_main(args, cfg):
 
             status = [(f"board B: {res['board_tags']}/4 tags   tag A: {'yes' if res['tag_a'] else 'no'}",
                        (255, 255, 255))]
+            if res['problem']:
+                status.append((res['problem'], (0, 0, 255)))
             if pose is not None:
+                where = res['pose']['surface'] if res['pose'] else '?'
                 status.append((f"object: x {pose['x'] * 100:.1f} cm  y {pose['y'] * 100:.1f} cm  "
-                               f"rot {pose['yaw_deg']:.0f} deg", (80, 220, 80) if stable else (0, 200, 255)))
+                               f"rot {pose['yaw_deg']:.0f} deg  on {where}",
+                               (80, 220, 80) if stable else (0, 200, 255)))
                 status.append(('STABLE - publishing /object_pose' if stable else 'settling ...',
                                (80, 220, 80) if stable else (0, 200, 255)))
-                if res['pose']['tilt_deg'] > 15:
+                if res['pose'] and res['pose']['tilt_deg'] > 15:
                     status.append((f"tag A tilted {res['pose']['tilt_deg']:.0f} deg - is it flat?", (0, 0, 255)))
             now = self.get_clock().now().nanoseconds / 1e9
             if now - self.last_print > 0.5:

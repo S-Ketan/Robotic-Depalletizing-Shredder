@@ -2,12 +2,15 @@
 """Pick the object where the CAMERA sees it (instead of the fixed ROD_X, ROD_Y).
 
 Uses the team's rod_pick.py / sequence_moveit.py unchanged; only the object's
-position and rotation come from /object_pose (published by tag_detector).
+position, rotation and the surface it stands on come from /object_pose
+(published by tag_detector). Objects may stand on the arm's board or on the
+lower table/floor around it (settings: config/tags_layout.yaml, "surfaces").
 
   1. wait for a stable /object_pose
   2. turn the arm (joint 1) toward the object, turn the gripper (joint 6) across it
-  3. move in a straight line until the gripper is exactly above the object
-  4. --mode point : lower to 3 cm above the object, wait, go back up, home   (default, safe)
+  3. go down to just above the object's height, then move in a straight line until
+     the gripper is exactly above the object (joint 5 limits the reach higher up)
+  4. --mode point : point at the object 1.5 cm above it, go back, home   (default, safe)
      --mode pick  : go down, grasp, lift, put it back down, release, home
 
 Needs (each in its own terminal):
@@ -16,6 +19,7 @@ Needs (each in its own terminal):
 Then:
   ros2 run object_detection camera_pick              # point mode
   ros2 run object_detection camera_pick --mode pick
+For the full task (pick + insert into the shredder) use camera_insert.
 """
 import argparse
 import math
@@ -24,6 +28,7 @@ import threading
 import time
 
 import rclpy
+import yaml
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.time import Time
@@ -33,16 +38,19 @@ from shape_msgs.msg import SolidPrimitive
 
 import pick_place.rod_pick as rp
 from pick_place.sequence_moveit import SETTLE
+from object_detection.tag_detector import default_config
 
 REACH_MIN, REACH_MAX = 0.20, 0.40   # object distance from the arm base we accept (m)
 J6_MIN, J6_MAX = 0.60, 2.97         # joint 6 range we allow (our arm has a hard stop at ~0.52)
 J6_SIGN = -1                        # direction of joint 6 when the gripper points down (checked in sim)
 MAX_ANGLE_ERR = 5.0                 # deg - stop before grasping if the fingers are not across the object
 CLEARANCE = 0.015                   # fingertips this far above the object's top while moving sideways (m)
-# With the gripper pointing down, joint 5 is at its limit at the usual ABOVE_PICK height beyond ~32 cm.
-# So the arm first goes down to just above the object's height, THEN moves sideways (reach ~40 cm).
-HOVER_DOWN = rp.ABOVE_TIP_HEIGHT - (rp.ROD_HEIGHT + CLEARANCE)   # ABOVE_PICK -> hover height
-GRASP_DOWN = rp.DOWN - HOVER_DOWN                                 # hover height -> grasp height
+MOVEIT_TIMEOUT = 90.0               # s - give up (instead of hanging) if MoveIt does not answer
+# Going down from the hover height to the grasp height (independent of the surface):
+GRASP_DOWN = rp.ROD_HEIGHT + CLEARANCE - rp.GRIP_HEIGHT
+# Putting the object back: release it this far above the surface (touching = collision in MoveIt,
+# rod_pick.py does the same with 1 cm)
+PUT_DOWN = GRASP_DOWN - 0.008
 
 
 def wrap90(a):
@@ -58,41 +66,59 @@ def quat_yaw(q):
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
 
 
+def load_surfaces():
+    """The arm's board and the lower surface around it, from config/tags_layout.yaml."""
+    with open(default_config()) as f:
+        s = yaml.safe_load(f).get('surfaces')
+    if not s:   # old settings file: one flat table at the arm's height
+        s = {'board': {'x_min': -0.30, 'x_max': 0.30, 'y_min': -0.175, 'y_max': 0.175, 'z': 0.0},
+             'around_z': 0.0}
+    return s
+
+
 class CameraPick(rp.RodPick):
     def __init__(self):
         super().__init__()
-        self.seen = []                      # (time, x, y, yaw)
-        self.obj = None
+        self.seen = []                      # (time, x, y, surface z, yaw)
+        self.obj = None                     # (x, y, yaw) of the grip point
+        self.surface = 0.0                  # top of the surface the object stands on
+        self.surfaces = load_surfaces()
         self.create_subscription(PoseStamped, '/object_pose', self.on_pose, 10)
 
-    def on_pose(self, msg):
-        p = msg.pose
-        self.seen.append((time.time(), p.position.x, p.position.y, quat_yaw(p.orientation)))
-        self.seen = self.seen[-50:]
-
-    def wait_for_object(self, timeout=30.0):
-        """Median of the /object_pose messages of the last second."""
-        self.get_logger().info('Waiting for /object_pose from the camera ...')
+    # MoveIt sometimes loses an answer right after connecting; never wait forever for it.
+    def wait_for(self, future):
         t0 = time.time()
-        while time.time() - t0 < timeout:
-            recent = [s for s in self.seen if time.time() - s[0] < 1.0]
-            if len(recent) >= 5:
-                x = statistics.median(s[1] for s in recent)
-                y = statistics.median(s[2] for s in recent)
-                ref = recent[-1][3]
-                yaw = ref + statistics.median(wrap90(s[3] - ref) for s in recent)
-                return x, y, yaw
-            time.sleep(0.1)
-        return None
+        while rclpy.ok() and not future.done():
+            if time.time() - t0 > MOVEIT_TIMEOUT:
+                raise TimeoutError(f'MoveIt did not answer within {MOVEIT_TIMEOUT:.0f} s - '
+                                   'stop this script (Ctrl+C) and start it again.')
+            time.sleep(0.01)
+        return future.result()
 
-    # -- the object in MoveIt, at the measured spot and rotation -------------
+    # -- the world in MoveIt --------------------------------------------------
+    def add_world(self, edge_y=None):
+        """Arm's board (top at its z) on a lower table (top at around_z).
+        edge_y: the table ends this far to the arm's RIGHT (rod_insert set-up); None = big table."""
+        b, az = self.surfaces['board'], self.surfaces['around_z']
+        bz = b.get('z', 0.0)
+        if bz - az > 0.001:
+            self.add_box('board', size=(b['x_max'] - b['x_min'], b['y_max'] - b['y_min'], bz - az),
+                         position=((b['x_max'] + b['x_min']) / 2, (b['y_max'] + b['y_min']) / 2, (bz + az) / 2))
+        if edge_y is None:
+            self.add_box('table', size=(1.4, 1.4, 0.04), position=(0.2, 0.0, az - 0.02))
+        else:
+            left = 0.7
+            self.add_box('table', size=(1.4, left + edge_y, 0.04),
+                         position=(0.2, (left - edge_y) / 2, az - 0.02))
+
     def make_rod(self):
+        """The object as MoveIt sees it: at the measured spot and rotation, on its surface."""
         x, y, yaw = self.obj
         rod = CollisionObject()
         rod.header.frame_id = 'base_link'
         rod.id = 'rod'
         pose = Pose()
-        pose.position.x, pose.position.y, pose.position.z = x, y, rp.ROD_HEIGHT / 2
+        pose.position.x, pose.position.y, pose.position.z = x, y, self.surface + rp.ROD_HEIGHT / 2
         cz, sz = math.cos(yaw / 2), math.sin(yaw / 2)
         if rp.SHAPE == 'rod':
             rod.primitives.append(SolidPrimitive(
@@ -101,7 +127,7 @@ class CameraPick(rp.RodPick):
             pose.orientation.w, pose.orientation.x = cz * c, cz * c
             pose.orientation.y, pose.orientation.z = sz * c, sz * c
         else:
-            # box x = thickness (along tag x), y = length (along tag y = the tag's "top" arrow)
+            # box x = thickness (along tag x), y = length (along tag y = the tag's arrow)
             rod.primitives.append(SolidPrimitive(
                 type=SolidPrimitive.BOX, dimensions=[rp.ROD_THICK, rp.ROD_LENGTH, rp.ROD_HEIGHT]))
             pose.orientation.w, pose.orientation.z = cz, sz
@@ -109,13 +135,62 @@ class CameraPick(rp.RodPick):
         rod.operation = CollisionObject.ADD
         return rod
 
+    # -- the camera -------------------------------------------------------------
+    def on_pose(self, msg):
+        p = msg.pose
+        self.seen.append((time.time(), p.position.x, p.position.y, p.position.z, quat_yaw(p.orientation)))
+        self.seen = self.seen[-50:]
+
+    def wait_for_object(self, timeout=30.0):
+        """Median of the /object_pose messages of the last second: (x, y, surface z, yaw)."""
+        self.get_logger().info('Waiting for /object_pose from the camera ...')
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            recent = [s for s in self.seen if time.time() - s[0] < 1.0]
+            if len(recent) >= 5:
+                x = statistics.median(s[1] for s in recent)
+                y = statistics.median(s[2] for s in recent)
+                z = statistics.median(s[3] for s in recent)
+                ref = recent[-1][4]
+                yaw = ref + statistics.median(wrap90(s[4] - ref) for s in recent)
+                return x, y, z, yaw
+            time.sleep(0.1)
+        return None
+
+    def locate(self):
+        """Wait for the object and check it can be picked. Returns the joint pose that faces it, or None."""
+        found = self.wait_for_object()
+        if found is None:
+            self.get_logger().error('No /object_pose for 30 s - is tag_detector running, does the camera '
+                                    'see board B and tag A, and does the window say STABLE?')
+            return None
+        x, y, z, yaw = found
+        dist = math.hypot(x, y)
+        where = 'arm board' if z > self.surfaces['around_z'] + 0.005 else 'table around the board'
+        self.get_logger().info(f'Object (grip point) at x {x * 100:.1f} cm, y {y * 100:.1f} cm on the {where}, '
+                               f'rotated {math.degrees(yaw):.0f}° (distance {dist * 100:.1f} cm)')
+        if not REACH_MIN <= dist <= REACH_MAX:
+            self.get_logger().error(f'Object is {dist * 100:.0f} cm from the arm base; allowed '
+                                    f'{REACH_MIN * 100:.0f}-{REACH_MAX * 100:.0f} cm. Not moving.')
+            return None
+        phi = math.atan2(y, x)                                  # joint 1: face the object
+        j6 = rp.J6 + J6_SIGN * wrap90(yaw - phi)                # joint 6: fingers across it
+        if not J6_MIN <= j6 <= J6_MAX:
+            self.get_logger().error(f'Joint 6 would need {j6:.2f} rad (allowed {J6_MIN}-{J6_MAX}). '
+                                    'Turn the object so it lies across the line from the arm base to it.')
+            return None
+        self.obj, self.surface = (x, y, yaw), z
+        self.hover_down = rp.ABOVE_TIP_HEIGHT - (z + rp.ROD_HEIGHT + CLEARANCE)   # ABOVE_PICK -> hover
+        above = list(rp.ABOVE_PICK)
+        above[0], above[5] = phi, j6
+        return above
+
     # -- checks -----------------------------------------------------------------
     def finger_line_angle(self):
         """Direction (rad) of the gripper's x axis = the line the held object lies along."""
         t = self.tf_buffer.lookup_transform('base_link', 'gripper_base', Time(),
                                             timeout=Duration(seconds=2.0))
         q = t.transform.rotation
-        # first column of the rotation matrix = gripper x axis in base_link
         xx = 1 - 2 * (q.y * q.y + q.z * q.z)
         xy = 2 * (q.x * q.y + q.w * q.z)
         return math.atan2(xy, xx)
@@ -124,7 +199,7 @@ class CameraPick(rp.RodPick):
         x, y, yaw = self.obj
         cur = self.gripper_pose()
         err_mm = math.hypot(cur.position.x - x, cur.position.y - y) * 1000
-        object_line = yaw + math.pi / 2          # long side along the tag's y axis
+        object_line = yaw + math.pi / 2          # long side along the tag's arrow (y axis)
         err_deg = abs(math.degrees(wrap90(self.finger_line_angle() - object_line)))
         self.get_logger().info(f'Gripper above object: {err_mm:.1f} mm off, '
                                f'fingers {err_deg:.1f}° off from "across the object"')
@@ -144,94 +219,83 @@ class CameraPick(rp.RodPick):
         cur = self.gripper_pose()
         return self.move_straight(dx=self.start_xy[0] - cur.position.x, dy=self.start_xy[1] - cur.position.y)
 
+    # -- step lists -------------------------------------------------------------
+    def approach_steps(self, above):
+        return [
+            ('Going home',                    lambda: self.arm_to(rp.HOME)),
+            ('Opening gripper',               lambda: self.gripper_to(rp.OPEN)),
+            ('Turning toward the object',     lambda: self.arm_to(above)),
+            (f'Down to {CLEARANCE * 100:.1f} cm above the object height',
+                                              lambda: self.move_straight(dz=-self.hover_down)),
+            ('Straight line until above it',  self.over_object),
+            ('Checking position',             self.check_above),
+        ]
+
+    def grasp_steps(self):
+        return [
+            ('Straight down to object',       lambda: self.move_straight(dz=-GRASP_DOWN)),
+            ('Attach object in MoveIt',       self.attach_rod),
+            ('Grasping',                      lambda: self.gripper_to(rp.CLOSED)),
+            ('Lifting',                       lambda: self.move_straight(dz=+GRASP_DOWN)),
+        ]
+
+    def leave_steps(self):
+        """From the hover height above the object back to the ABOVE_PICK height."""
+        return [
+            ('Back along the same line',      self.back_from_object),
+            ('Straight up',                   lambda: self.move_straight(dz=+self.hover_down)),
+        ]
+
+    def run_steps(self, steps):
+        for name, action in steps:
+            self.get_logger().info(name)
+            if not action():
+                self.get_logger().error(f'Step "{name}" failed - stopping.')
+                return False
+            time.sleep(SETTLE)
+        self.get_logger().info('Done!')
+        return True
+
     # -- the task -----------------------------------------------------------
     def run_camera(self, mode):
         self.get_logger().info(f'Waiting for MoveIt ... (mode: {mode})')
         self.move_client.wait_for_server()
         self.gripper_pose()
-        self.add_box('table', size=(1.2, 1.2, 0.04), position=(0.2, 0.0, -0.025))
+        self.add_world()
         self.detach_rod()
-
-        found = self.wait_for_object()
-        if found is None:
-            self.get_logger().error('No /object_pose for 30 s - is tag_detector.py running and '
-                                    'does the camera see board B and tag A?')
+        above = self.locate()
+        if above is None:
             return
-        x, y, yaw = found
-        dist = math.hypot(x, y)
-        self.get_logger().info(f'Object at x {x * 100:.1f} cm, y {y * 100:.1f} cm, '
-                               f'rotated {math.degrees(yaw):.0f}° (distance {dist * 100:.1f} cm)')
-        if not REACH_MIN <= dist <= REACH_MAX:
-            self.get_logger().error(f'Object is {dist * 100:.0f} cm from the arm base; allowed '
-                                    f'{REACH_MIN * 100:.0f}-{REACH_MAX * 100:.0f} cm. Not moving.')
-            return
-        self.obj = found
         self.add_rod()
 
-        phi = math.atan2(y, x)                                  # joint 1: face the object
-        j6 = rp.J6 + J6_SIGN * wrap90(yaw - phi)                # joint 6: fingers across it
-        if not J6_MIN <= j6 <= J6_MAX:
-            self.get_logger().error(f'Joint 6 would need {j6:.2f} rad (allowed {J6_MIN}-{J6_MAX}). '
-                                    'Turn the object a bit and try again.')
-            return
-        above = list(rp.ABOVE_PICK)
-        above[0], above[5] = phi, j6
-
-        steps = [
-            ('Going home',                    lambda: self.arm_to(rp.HOME)),
-            ('Opening gripper',               lambda: self.gripper_to(rp.OPEN)),
-            ('Turning toward the object',     lambda: self.arm_to(above)),
-            (f'Down to {CLEARANCE * 100:.1f} cm above the object height',
-                                              lambda: self.move_straight(dz=-HOVER_DOWN)),
-            ('Straight line until above it',  self.over_object),
-            ('Checking position',             self.check_above),
-        ]
+        steps = self.approach_steps(above)
         if mode == 'point':
-            steps += [
-                ('Pointing at the object (2 s)',  lambda: time.sleep(2.0) or True),
-            ]
+            steps += [('Pointing at the object (2 s)', lambda: time.sleep(2.0) or True)]
         else:
-            steps += [
-                ('Straight down to object',       lambda: self.move_straight(dz=-GRASP_DOWN)),
-                ('Attach object in MoveIt',       self.attach_rod),
-                ('Grasping',                      lambda: self.gripper_to(rp.CLOSED)),
-                ('Lifting',                       lambda: self.move_straight(dz=+GRASP_DOWN)),
+            steps += self.grasp_steps() + [
                 ('Holding (2 s)',                 lambda: time.sleep(2.0) or True),
-                ('Putting it back down',          lambda: self.move_straight(dz=-GRASP_DOWN)),
+                ('Putting it back down',          lambda: self.move_straight(dz=-PUT_DOWN)),
                 ('Releasing',                     lambda: self.gripper_to(rp.OPEN)),
                 ('Detach object in MoveIt',       self.detach_rod),
-                ('Straight up',                   lambda: self.move_straight(dz=+GRASP_DOWN)),
+                ('Straight up',                   lambda: self.move_straight(dz=+PUT_DOWN)),
             ]
-        steps += [
-            ('Back along the same line',      self.back_from_object),
-            ('Straight up',                   lambda: self.move_straight(dz=+HOVER_DOWN)),
-            ('Back home',                     lambda: self.arm_to(rp.HOME)),
-        ]
-
-        for name, action in steps:
-            self.get_logger().info(name)
-            if not action():
-                self.get_logger().error(f'Step "{name}" failed - stopping.')
-                return
-            time.sleep(SETTLE)
-        self.get_logger().info('Done!')
+        steps += self.leave_steps() + [('Back home', lambda: self.arm_to(rp.HOME))]
+        self.run_steps(steps)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--mode', choices=['point', 'pick'], default='point')
-    from rclpy.utilities import remove_ros_args   # ros2 launch adds --ros-args ...
-    import sys as _sys
-    args = ap.parse_args(remove_ros_args(_sys.argv)[1:])
+def run_node(node_class, method, *args):
+    """Start the node with a background executor, run node.<method>(*args), exit cleanly."""
     rclpy.init()
-    node = CameraPick()
+    node = node_class()
     executor = MultiThreadedExecutor()
     executor.add_node(node)
     threading.Thread(target=executor.spin, daemon=True).start()
     try:
-        node.run_camera(args.mode)
+        getattr(node, method)(*args)
     except KeyboardInterrupt:
         pass
+    except TimeoutError as e:
+        node.get_logger().error(str(e))
     finally:
         # Leave without tearing down ROS threads one by one (that can print
         # "terminate called without an active exception" on exit).
@@ -240,6 +304,15 @@ def main():
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--mode', choices=['point', 'pick'], default='point')
+    from rclpy.utilities import remove_ros_args   # ros2 launch adds --ros-args ...
+    import sys as _sys
+    args = ap.parse_args(remove_ros_args(_sys.argv)[1:])
+    run_node(CameraPick, 'run_camera', args.mode)
 
 
 if __name__ == '__main__':
