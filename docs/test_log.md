@@ -17,7 +17,8 @@ Applied Robotics, WS 2026/27 · AgileX PiPER with AgileX gripper
 | Arm driver | `agx_arm_ros`, `ros2` branch |
 | Arm SDK | `pyAgxArm` |
 | Arm firmware | S-V1.6-5 (older than 1.8.5: teaching mode is not left automatically) |
-| Own code | `pick_place` package: `play.py`, `sequence.py`, `sequence_moveit.py`, `rod_pick.py`, `rod_tilt.py`, `rod_insert.py`; `object_detection` package: `tag_detector.py`, `camera_pick.py`, `make_tags.py`; tools: `arm_check.py`, `gripper_reset.py`, `set_joint_zero.py`, `j6_range_test.py` |
+| Own code | `pick_place` package: `play.py`, `sequence.py`, `sequence_moveit.py`, `rod_pick.py`, `rod_tilt.py`, `rod_insert.py`; `object_detection` package: `tag_detector.py`, `camera_pick.py`, `camera_insert.py`, `make_tags.py`; tools: `arm_check.py`, `gripper_reset.py`, `set_joint_zero.py`, `j6_range_test.py` |
+| Camera | Intel RealSense D435, USB 3, colour 1280×720 @ 15 fps (`realsense2_camera`), tags via OpenCV aruco (tag36h11) |
 | Real-arm connection | USB-CAN adapter (Geschwister Schneider / gs_usb), `can0`, 1 Mbit/s |
 | Real-arm speed | `speed_percent = 20` (driver), `SPEED = 0.1` and `SETTLE` pause (MoveIt script) |
 
@@ -493,3 +494,73 @@ Common problems when installing or starting the software. Not test sessions, jus
 - Camera on a stand at the planned spot; check all tags are seen from there
 - Real arm: `camera_pick` point → pick (spirit level on the table) → `camera_insert`
 - Later: several objects (one tag A ID each), picked one after another
+
+---
+
+## Session 9 – 10.12.2026 – [REAL] Camera-guided full task in the lab: board-edge clearance, automatic mode
+
+### Setup
+- Real arm: `piper_real_moveit`; camera: RealSense D435, USB 3, colour 1280×720 @ 15 fps, `camera.launch.py` + `tag_detector`
+- Board B on the arm's board at (20, −9) cm, yaw 0° (x arrow = arm forward); tag A (ID 10, 50 mm) on the spirit level, 10 cm from its middle
+- Object: spirit level 40 × 4.7 × 2.0 cm, lying on the table around the arm's board (2 cm below the board top)
+- Scripts: `camera_insert --once` (one object) and `camera_insert` (automatic mode: waits until a pickable object lies still for 2 s, warns 3 s, picks and inserts, repeats)
+- Shredder set-up unchanged from Session 7 (`EDGE_Y = 0.25`, `PUSH = 0.07`, `OPENING_Z = 0.09`, `TILT_DEG = −45`)
+
+### Tests
+Positions are the grip point (middle of the level) from the camera, in cm from the base centre (x forward, y left). Rotation = tag A's x axis.
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 1 | `camera_insert --once`, table in front (34.6, 9.8), 5° | full task, no contact with the board | ⚠️ | all steps completed ("Done!"), level inserted, but one gripper finger touched the arm's board edge while going down (P1) |
+| 2 | Measure the arm's board edges from the base centre | real values for the config | ✅ | front edge 31 cm, left edge 18 cm (config had estimated ±30 / ±17.5 cm) |
+| 3 | New finger clearance rule, offline check (6 cases, no arm motion) | positions where a finger comes within 1.5 cm of the board edge are refused | ✅ | position of #1: refused ("move about 3 cm further away"); front 37 cm: refused; front 38 cm: OK; left, lying front–back, 33 cm: OK; left 24 cm: refused; object on the board: OK |
+| 4 | `camera_insert --once`, table left (5.0, 32.7), −88° (lying front–back) | full task, fingers clear of the board | ✅ | fingers clear of the board edge (calculated ~10 cm gap), level landed |
+| 5 | `camera_insert --once`, table in front (38.3, 5.0), −1° | full task, fingers clear of the board | ✅ | rear finger clear of the board's front edge (calculated ~2.4 cm gap), level landed |
+| 6 | `camera_insert` (automatic), table front-left (25.8, 26.9), 76° (~30° from "across the arm") | full task | ❌ | grasp OK, "Lifting" stopped at 0 % (P2); arm released the level and returned home with a recovery script |
+| 7 | Same spot after the fix of P2 (25.8, 27.3), 75° | full task | ✅ | lift, tilt, insertion, release, home completed |
+| 8 | Automatic mode, operator places the level at different spots one after another | each pickable object picked and inserted; not pickable spots: arm stays still | ✅ | counter reached **11 objects inserted** (including #7); the program did not stop on a failed step. Spots and landing were not recorded per object |
+
+Gripper position before grasping (check step): 0.0–0.3 mm from the grip point, fingers 0.0–0.1° from "across the object" in all runs.
+
+### Problems
+**P1 – Gripper finger touched the arm's board edge (object on the table in front)**
+- Observation: test 1, the finger on the board side touched the board edge while the gripper went down to the level on the table
+- Cause: the gripper opened to 7 cm (`OPEN`) before going down, so the outer face of each finger was 6.1 cm from the grip point (3.5 cm half opening + 2.6 cm finger). With the grip point at 34.6 cm the finger reached back to ~28.5 cm, over the board (front edge at 31 cm). For an object on the lower surface the fingertips go below the board top. The existing edge rule only checked the object itself (3 cm margin), not the fingers
+- Fix: open only 4.5 cm before going down (object thickness 2.0 cm + 1.25 cm each side) → outer finger face 4.85 cm from the grip point; new check: for an object on the lower surface, both finger outlines (2.6 × 5.6 cm each, from the gripper model) must stay ≥ 1.5 cm from the board edge, otherwise the arm does not move and the terminal says how far to move the object; board edges in `tags_layout.yaml` set to the measured values
+- Result: tests 3–5
+
+**P2 – "Lifting" stopped at 0 % after grasping (object turned ~30° from "across the arm")**
+- Observation: test 6; MoveIt's `/check_state_validity` reported a contact *table ↔ held object, 5.8 mm deep*. The gripper's z axis was 3.2° from vertical at this position (TF)
+- Cause: the held object is attached to the gripper along the gripper's axes (`rod_pick.make_held_rod`), so in MoveIt the 40 cm level tilted with the gripper. When the level lies across the arm's direction (tests 1–5) this tilt does not lower its ends; turned ~30°, one end was ~5.6 mm lower and inside the table model. The real level lay flat on the table
+- Recovery: remove the object from MoveIt (no motion), open the gripper to 4.5 cm (level stays on the table), straight up 8 cm, home
+- Fix: `camera_pick` attaches the held object level (long side horizontal, same direction as the gripper's x axis) and 2 mm above the surface (`HELD_LIFT`); offline check with the measured tilt (3.2°) and with a larger tilt (end ~19 mm low before the fix) → long side horizontal, direction unchanged
+- Result: test 7 at the same spot
+
+### Code changes
+- `camera_pick.py`: `APPROACH_OPEN` (4.5 cm), finger size (`FINGER_THICK`, `FINGER_WIDTH`), `FINGER_EDGE_CLEARANCE` (1.5 cm), finger outline check in `check_object`; `make_held_rod` keeps the held object level, `HELD_LIFT` (2 mm)
+- `tags_layout.yaml`: `surfaces.board` = measured edges (x −29…31 cm, y −17…18 cm)
+- Commit `f559d95` on branch `camera-setup`
+
+### Placement limits (level on the table, 2 cm below the board)
+| Where | Middle of the level | Result |
+|---|---|---|
+| In front of the board, lying left–right | 37.5–40 cm in front of the base | picked |
+| In front of the board, lying left–right | < 37.4 cm | refused (finger too close to the board edge) |
+| Left of the board, lying front–back | ≥ ~25 cm left of the base (fingers ≥ 1.5 cm from the left edge at 18 cm) | picked |
+| Any | > 40 cm from the base | refused (reach) |
+| Any | turned more than ~55° from "across the arm" | refused (joint 6 range) |
+| Any | across the board edge or < 3 cm from it | refused |
+
+### Learnings
+- The gripper fingers need their own clearance check: on the lower surface the fingertips are below the board top, and an object that keeps its distance from the edge does not guarantee the fingers do.
+- Opening the gripper only as wide as needed (object + placement tolerance) makes the area around the board usable.
+- Far from the base the gripper is a few degrees off vertical (3.2° at 37 cm on the table). For a long held object this matters in MoveIt only when the object is not across the arm's direction, so it did not show in earlier tests.
+- MoveIt's `/check_state_validity` names the colliding bodies; useful to explain a straight line that stops at 0 %.
+
+### Next steps
+- Camera on a fixed stand (planned position, Session 8); check all tags are seen from there
+- Automatic mode: record position, rotation and landing for each object to get a success rate and a map of pickable / refused spots
+- Placement tolerance of tag A on the object (position and arrow direction)
+- Several objects with their own tag A IDs and sizes
+- Pull request `camera-setup` → `main`
+- Paper: camera-guided pick, clearance rule, results
