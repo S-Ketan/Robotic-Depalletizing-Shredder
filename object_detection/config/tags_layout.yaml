@@ -35,8 +35,9 @@ tag_a:
 
 # ---- Where objects can stand ------------------------------------------------------------
 surfaces:
-  # the arm's board (top = z 0); the base is roughly in its middle
-  board: {x_min: -0.30, x_max: 0.30, y_min: -0.175, y_max: 0.175, z: 0.0}
+  # the arm's board (top = z 0), 60 x 35 cm. Measured in the lab on 10.12.2026 from the base
+  # centre: front edge 31 cm, left edge 18 cm (back and right edges follow from the board size).
+  board: {x_min: -0.29, x_max: 0.31, y_min: -0.17, y_max: 0.18, z: 0.0}
   around_z: -0.02       # table or floor around the board = board thickness lower
   edge_margin: 0.03     # objects (middle, tag and both ends) must be this far from a board edge
 

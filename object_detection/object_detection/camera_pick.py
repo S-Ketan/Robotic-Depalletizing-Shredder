@@ -51,6 +51,44 @@ GRASP_DOWN = rp.ROD_HEIGHT + CLEARANCE - rp.GRIP_HEIGHT
 # Putting the object back: release it this far above the surface (touching = collision in MoveIt,
 # rod_pick.py does the same with 1 cm)
 PUT_DOWN = GRASP_DOWN - 0.008
+# Fingers (agx_gripper model): each finger is 2.6 cm thick (closing direction) and 5.6 cm wide
+# (along the object). Open them only this wide before going down, so they need less room
+# next to the object: object thickness + 1.25 cm each side for camera/placement error.
+FINGER_THICK, FINGER_WIDTH = 0.026, 0.056
+APPROACH_OPEN = min(rp.OPEN, rp.ROD_THICK + 0.025)
+# For an object on the LOWER surface the fingertips go below the board's top, so both fingers
+# must stay this far away from the board's edge (they must never touch it).
+FINGER_EDGE_CLEARANCE = 0.015
+# The held object in MoveIt sits this much above the surface (touching = collision in MoveIt)
+HELD_LIFT = 0.002
+
+
+def quat_to_matrix(x, y, z, w):
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+
+
+def matrix_to_quat(m):
+    """Rotation matrix -> quaternion (x, y, z, w)."""
+    tr = m[0][0] + m[1][1] + m[2][2]
+    if tr > 0:
+        s = 2 * math.sqrt(tr + 1)
+        return ((m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, s / 4)
+    i = max(range(3), key=lambda k: m[k][k])
+    j, k = (i + 1) % 3, (i + 2) % 3
+    s = 2 * math.sqrt(1 + m[i][i] - m[j][j] - m[k][k])
+    q = [0.0, 0.0, 0.0]
+    q[i] = s / 4
+    q[j] = (m[j][i] + m[i][j]) / s
+    q[k] = (m[k][i] + m[i][k]) / s
+    return q[0], q[1], q[2], (m[k][j] - m[j][k]) / s
+
+
+def cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
 
 def wrap90(a):
@@ -164,6 +202,33 @@ class CameraPick(rp.RodPick):
             time.sleep(0.1)
         return None
 
+    def finger_corners(self, x, y, yaw):
+        """Footprints of the two (opened) fingers around the grip point: list of corner (x, y)."""
+        across = (math.cos(yaw), math.sin(yaw))        # closing direction = tag x axis (across the object)
+        along = (-math.sin(yaw), math.cos(yaw))        # along the object
+        corners = []
+        for side in (-1, 1):
+            c = APPROACH_OPEN / 2 + FINGER_THICK / 2  # finger centre, from the grip point
+            for da in (-FINGER_THICK / 2, FINGER_THICK / 2):
+                for dl in (-FINGER_WIDTH / 2, FINGER_WIDTH / 2):
+                    d = side * c + da
+                    corners.append((x + d * across[0] + dl * along[0], y + d * across[1] + dl * along[1]))
+        return corners
+
+    def board_edge_problem(self, x, y, z, yaw):
+        """None if both fingers stay clear of the board's edge, else how far they would get."""
+        b = self.surfaces['board']
+        if z >= b.get('z', 0.0) - 0.005:
+            return None                                 # object on the board itself: no step to hit
+        m = FINGER_EDGE_CLEARANCE
+        worst = None
+        for cx, cy in self.finger_corners(x, y, yaw):
+            # how deep this corner is inside the board grown by the clearance (0 = outside)
+            depth = min(cx - (b['x_min'] - m), (b['x_max'] + m) - cx, cy - (b['y_min'] - m), (b['y_max'] + m) - cy)
+            if depth > 0 and (worst is None or depth > worst):
+                worst = depth
+        return worst
+
     def check_object(self, found):
         """Can the arm pick it? Returns (joint pose that faces it, None) or (None, reason)."""
         x, y, z, yaw = found
@@ -171,6 +236,10 @@ class CameraPick(rp.RodPick):
         if not REACH_MIN <= dist <= REACH_MAX:
             return None, (f'object is {dist * 100:.0f} cm from the arm base '
                           f'(allowed {REACH_MIN * 100:.0f}-{REACH_MAX * 100:.0f} cm)')
+        edge = self.board_edge_problem(x, y, z, yaw)
+        if edge is not None:
+            return None, (f'a gripper finger would come within {FINGER_EDGE_CLEARANCE * 100:.1f} cm of the '
+                          f'board edge: move the object about {math.ceil(edge * 100)} cm further away from the board')
         phi = math.atan2(y, x)                                  # joint 1: face the object
         j6 = rp.J6 + J6_SIGN * wrap90(yaw - phi)                # joint 6: fingers across it
         if not J6_MIN <= j6 <= J6_MAX:
@@ -201,6 +270,43 @@ class CameraPick(rp.RodPick):
         if above is None:
             self.get_logger().error(f'Not moving: {why}.')
         return above
+
+    # -- the object in the gripper (MoveIt) ---------------------------------------
+    def make_held_rod(self):
+        """rod_pick's held object, but kept LEVEL (and HELD_LIFT higher) in MoveIt.
+
+        Far from the base the gripper hangs a few degrees off vertical (3° at 37 cm on the
+        table). rod_pick attaches the object along the gripper's axes, so a 40 cm object then
+        tilts with it and one end dips into the table in MoveIt. When the object does not lie
+        straight across the arm's direction, that end is 'in collision' and the lift fails at 0 %
+        (lab 10.12.2026: 5.8 mm deep at 25.8/26.9 cm, turned 30° from across). The real object
+        lies flat on its surface when the fingers close, so attach it flat.
+        """
+        rod = rp.RodPick.make_held_rod(self)
+        if rp.SHAPE != 'box':          # a round rod is not affected by this; keep rod_pick's pose
+            return rod
+        t = self.tf_buffer.lookup_transform('base_link', 'gripper_base', Time(),
+                                            timeout=Duration(seconds=2.0))
+        q = t.transform.rotation
+        R = quat_to_matrix(q.x, q.y, q.z, q.w)           # columns = gripper axes in base_link
+        gx = [R[0][0], R[1][0], 0.0]                      # gripper x (object's length) made level
+        n = math.hypot(gx[0], gx[1])
+        ax_x = [gx[0] / n, gx[1] / n, 0.0]
+        ax_z = [0.0, 0.0, math.copysign(1.0, R[2][2])]   # vertical, same sense as the gripper's z
+        ax_y = cross(ax_z, ax_x)
+        to_g = lambda v: [sum(R[r][c] * v[r] for r in range(3)) for c in range(3)]   # R^T v
+        M = [to_g(ax_x), to_g(ax_y), to_g(ax_z)]          # object axes in the gripper frame (as rows)
+        M = [[M[c][r] for c in range(3)] for r in range(3)]   # -> columns
+        qx, qy, qz, qw = matrix_to_quat(M)
+        qn = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        qx, qy, qz, qw = qx / qn, qy / qn, qz / qn, qw / qn
+        pose = rod.primitive_poses[0]
+        lift = to_g([0.0, 0.0, HELD_LIFT])
+        pose.position.x += lift[0]
+        pose.position.y += lift[1]
+        pose.position.z += lift[2]
+        pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = qx, qy, qz, qw
+        return rod
 
     # -- checks -----------------------------------------------------------------
     def finger_line_angle(self):
@@ -240,7 +346,8 @@ class CameraPick(rp.RodPick):
     def approach_steps(self, above):
         return [
             ('Going home',                    lambda: self.arm_to(rp.HOME)),
-            ('Opening gripper',               lambda: self.gripper_to(rp.OPEN)),
+            (f'Opening gripper to {APPROACH_OPEN * 100:.1f} cm',
+                                              lambda: self.gripper_to(APPROACH_OPEN)),
             ('Turning toward the object',     lambda: self.arm_to(above)),
             (f'Down to {CLEARANCE * 100:.1f} cm above the object height',
                                               lambda: self.move_straight(dz=-self.hover_down)),
@@ -292,7 +399,7 @@ class CameraPick(rp.RodPick):
             steps += self.grasp_steps() + [
                 ('Holding (2 s)',                 lambda: time.sleep(2.0) or True),
                 ('Putting it back down',          lambda: self.move_straight(dz=-PUT_DOWN)),
-                ('Releasing',                     lambda: self.gripper_to(rp.OPEN)),
+                ('Releasing',                     lambda: self.gripper_to(APPROACH_OPEN)),
                 ('Detach object in MoveIt',       self.detach_rod),
                 ('Straight up',                   lambda: self.move_straight(dz=+PUT_DOWN)),
             ]
