@@ -13,10 +13,11 @@ board_b:
     - {id: 1, x: +0.0400, y: +0.0400}
     - {id: 2, x: -0.0400, y: -0.0400}
     - {id: 3, x: +0.0400, y: -0.0400}
-  # Where board B's orange cross is. PLANNED spot (front-right corner of the arm's board,
-  # see PiPER-Camera-Layout.png) - MEASURE it in the lab and correct these numbers.
-  # Turn board B so its orange x arrow points the same way as the arm's x (yaw_deg 0).
-  # z = height of board B's top above the arm's board (cardboard thickness, ~0.003).
+  # Where board B's orange cross is, measured in the lab on 04.12.2026 (front-right corner of
+  # the arm's board). yaw_deg = which way its x arrow (page right, ID 0 -> ID 1) points:
+  # 0 = arm forward. Seen from behind the arm: front row ID 1 (left), ID 3 (right),
+  # back row ID 0 (left), ID 2 (right).
+  # z = height of board B's top above the arm's board (paper taped directly on the wood: 0).
   position_in_arm_frame: {x: 0.200, y: -0.090, z: 0.0, yaw_deg: 0.0}
 
 # ---- Tag A: on top of the object --------------------------------------------------------

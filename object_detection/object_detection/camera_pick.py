@@ -141,21 +141,53 @@ class CameraPick(rp.RodPick):
         self.seen.append((time.time(), p.position.x, p.position.y, p.position.z, quat_yaw(p.orientation)))
         self.seen = self.seen[-50:]
 
+    def recent_object(self, window=1.0):
+        """Median of the /object_pose messages of the last second: (x, y, surface z, yaw), or None."""
+        recent = [s for s in self.seen if time.time() - s[0] < window]
+        if len(recent) < 5:
+            return None
+        x = statistics.median(s[1] for s in recent)
+        y = statistics.median(s[2] for s in recent)
+        z = statistics.median(s[3] for s in recent)
+        ref = recent[-1][4]
+        yaw = ref + statistics.median(wrap90(s[4] - ref) for s in recent)
+        return x, y, z, yaw
+
     def wait_for_object(self, timeout=30.0):
-        """Median of the /object_pose messages of the last second: (x, y, surface z, yaw)."""
+        """Wait up to timeout seconds for the object; returns (x, y, surface z, yaw) or None."""
         self.get_logger().info('Waiting for /object_pose from the camera ...')
         t0 = time.time()
         while time.time() - t0 < timeout:
-            recent = [s for s in self.seen if time.time() - s[0] < 1.0]
-            if len(recent) >= 5:
-                x = statistics.median(s[1] for s in recent)
-                y = statistics.median(s[2] for s in recent)
-                z = statistics.median(s[3] for s in recent)
-                ref = recent[-1][4]
-                yaw = ref + statistics.median(wrap90(s[4] - ref) for s in recent)
-                return x, y, z, yaw
+            found = self.recent_object()
+            if found is not None:
+                return found
             time.sleep(0.1)
         return None
+
+    def check_object(self, found):
+        """Can the arm pick it? Returns (joint pose that faces it, None) or (None, reason)."""
+        x, y, z, yaw = found
+        dist = math.hypot(x, y)
+        if not REACH_MIN <= dist <= REACH_MAX:
+            return None, (f'object is {dist * 100:.0f} cm from the arm base '
+                          f'(allowed {REACH_MIN * 100:.0f}-{REACH_MAX * 100:.0f} cm)')
+        phi = math.atan2(y, x)                                  # joint 1: face the object
+        j6 = rp.J6 + J6_SIGN * wrap90(yaw - phi)                # joint 6: fingers across it
+        if not J6_MIN <= j6 <= J6_MAX:
+            return None, (f'joint 6 would need {j6:.2f} rad (allowed {J6_MIN}-{J6_MAX}): turn the object '
+                          'so it lies across the line from the arm base to it')
+        above = list(rp.ABOVE_PICK)
+        above[0], above[5] = phi, j6
+        return above, None
+
+    def use_object(self, found):
+        """Remember the object to pick (position, rotation, surface) and log it."""
+        x, y, z, yaw = found
+        where = 'arm board' if z > self.surfaces['around_z'] + 0.005 else 'table around the board'
+        self.get_logger().info(f'Object (grip point) at x {x * 100:.1f} cm, y {y * 100:.1f} cm on the {where}, '
+                               f'rotated {math.degrees(yaw):.0f}° (distance {math.hypot(x, y) * 100:.1f} cm)')
+        self.obj, self.surface = (x, y, yaw), z
+        self.hover_down = rp.ABOVE_TIP_HEIGHT - (z + rp.ROD_HEIGHT + CLEARANCE)   # ABOVE_PICK -> hover
 
     def locate(self):
         """Wait for the object and check it can be picked. Returns the joint pose that faces it, or None."""
@@ -164,25 +196,10 @@ class CameraPick(rp.RodPick):
             self.get_logger().error('No /object_pose for 30 s - is tag_detector running, does the camera '
                                     'see board B and tag A, and does the window say STABLE?')
             return None
-        x, y, z, yaw = found
-        dist = math.hypot(x, y)
-        where = 'arm board' if z > self.surfaces['around_z'] + 0.005 else 'table around the board'
-        self.get_logger().info(f'Object (grip point) at x {x * 100:.1f} cm, y {y * 100:.1f} cm on the {where}, '
-                               f'rotated {math.degrees(yaw):.0f}° (distance {dist * 100:.1f} cm)')
-        if not REACH_MIN <= dist <= REACH_MAX:
-            self.get_logger().error(f'Object is {dist * 100:.0f} cm from the arm base; allowed '
-                                    f'{REACH_MIN * 100:.0f}-{REACH_MAX * 100:.0f} cm. Not moving.')
-            return None
-        phi = math.atan2(y, x)                                  # joint 1: face the object
-        j6 = rp.J6 + J6_SIGN * wrap90(yaw - phi)                # joint 6: fingers across it
-        if not J6_MIN <= j6 <= J6_MAX:
-            self.get_logger().error(f'Joint 6 would need {j6:.2f} rad (allowed {J6_MIN}-{J6_MAX}). '
-                                    'Turn the object so it lies across the line from the arm base to it.')
-            return None
-        self.obj, self.surface = (x, y, yaw), z
-        self.hover_down = rp.ABOVE_TIP_HEIGHT - (z + rp.ROD_HEIGHT + CLEARANCE)   # ABOVE_PICK -> hover
-        above = list(rp.ABOVE_PICK)
-        above[0], above[5] = phi, j6
+        self.use_object(found)
+        above, why = self.check_object(found)
+        if above is None:
+            self.get_logger().error(f'Not moving: {why}.')
         return above
 
     # -- checks -----------------------------------------------------------------
