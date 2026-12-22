@@ -74,7 +74,7 @@ class CameraInsert(CameraPick):
             ('Gripper down again, as when picking', lambda: self.arm_to(down(phi_open))),
             ('Moving over the opening',            self.over_opening),
             (f'Releasing (opening fully, {MAX_OPEN * 100:.0f} cm)', lambda: self.release(MAX_OPEN)),
-            ('Object dropped',                     lambda: time.sleep(1.0) or True),
+            ('Object dropped',                     lambda: time.sleep(0.3) or True),
             ('Back home',                          lambda: self.arm_to(HOME)),
         ]
 

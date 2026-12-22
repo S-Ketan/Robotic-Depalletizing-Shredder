@@ -41,14 +41,14 @@ FINGER_THICK, FINGER_WIDTH = 0.026, 0.056
 BODY_BOTTOM = 0.065              # underside of the gripper body
 BODY_HALF_Y, BODY_HALF_X = 0.082, 0.03
 
-# Speed (like MoveIt before: 10 % of 5 rad/s)
-VMAX = 0.5                       # rad/s, fastest joint
-AMAX = 0.5                       # rad/s^2
-LINE_SPEED = 0.04                # m/s along a straight line
+# Speed (22.12.2026: 0.5 rad/s, 4 cm/s -> 64 s per object; doubled -> 32 s; doubled again)
+VMAX = 2.0                       # rad/s, fastest joint (peak, in the middle of a move)
+AMAX = 4.8                       # rad/s^2
+LINE_SPEED = 0.16                # m/s along a straight line (peak)
 RATE = 100.0                     # targets per second
 ARRIVE_TOL = 0.035               # rad (2 deg): a move counts as done when every joint is this close ...
 ARRIVE_STILL = 0.002             # ... and has moved less than this in the last ARRIVE_WINDOW
-ARRIVE_WINDOW = 0.3              # s
+ARRIVE_WINDOW = 0.15             # s
 ARRIVE_TIMEOUT = 6.0             # s after the last target - then the move failed
 LINE_STEP = 0.004                # m between solved points on a straight line
 MAX_JUMP = 0.08                  # rad: a bigger joint change between two such points = arm flips
@@ -369,7 +369,7 @@ class DirectArm:
         # the joint that changes fastest along the path limits the time too
         n = len(qs) - 1
         jmax = max((max(abs(a - b) for a, b in zip(qs[k + 1], qs[k])) * n for k in range(n)), default=0.0)
-        T = max(duration_for(length, speed, 2 * speed), duration_for(jmax, VMAX, AMAX))
+        T = max(duration_for(length, speed, 4 * speed), duration_for(jmax, VMAX, AMAX))
         return self._play(qs, T)
 
     def move_line(self, points, held=None, margin=0.008, skip=(), speed=LINE_SPEED):
@@ -396,13 +396,13 @@ class DirectArm:
         while time.time() - t0 < GRIPPER_TIMEOUT:
             self._send(q, width)
             time.sleep(0.02)
-            if time.time() - t0 < 0.6:
+            if time.time() - t0 < 0.4:
                 continue
             with self.fb_lock:
                 hist = [h for h in self.fb_hist if h[2] is not None]
             if not hist:
                 return True                         # no gripper feedback (no gripper configured)
-            old = [h for h in hist if hist[-1][0] - h[0] >= 0.3]
+            old = [h for h in hist if hist[-1][0] - h[0] >= 0.2]
             if old and abs(hist[-1][2] - old[-1][2]) < 0.0005:
                 self.open_now = hist[-1][2]              # where the fingers really are (object!)
                 self.get_logger().info(f'  gripper at {hist[-1][2] * 100:.1f} cm')

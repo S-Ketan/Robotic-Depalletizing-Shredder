@@ -47,7 +47,7 @@ J6 = 1.57                                    # gripper turned 90° -> fingers cl
 HOME = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 ABOVE_PICK = [0.0, 1.60, -1.20, 0.0, 1.20, J6]   # gripper pointing down, fingertips ~11.5 cm above the board
 GRIP_FRACTION = 0.3                          # fingertips end at this part of the object's height
-SETTLE = 0.3                                 # s pause after each step (every move already waits for the arm)
+SETTLE = 0.05                                # s pause after each step (every move already waits for the arm)
 
 REACH_MIN, REACH_MAX = 0.20, 0.42   # object distance from the arm base we accept (m)
 J6_MIN, J6_MAX = 0.60, 2.52         # joint 6 range we allow: hard stop at ~0.52; 21.12.2026 it stalled
@@ -80,6 +80,7 @@ SQUEEZE = 0.006                     # the measured width can be ~3-5 mm too wide
 # must stay this far away from the board's edge (they must never touch it).
 FINGER_EDGE_CLEARANCE = 0.015
 DOWN_MARGIN = 0.005                 # fingers may come this close to the surface when grasping / putting back
+DOWN_SPEED = 0.12                    # m/s (peak) lowering to / lifting from the object
 HOME_TIP = 0.08                     # --mode home: first straight up until the fingertips are this high
 
 
@@ -352,7 +353,7 @@ class CameraPick(Node, DirectArm):
         """Compare the planned gripper height with the real arm's (joint sensors). If the real arm is
         lower, lower it that much less when grasping; stop if it is far lower than planned."""
         self.sag = 0.0
-        time.sleep(0.5)                                     # let the real arm settle
+        time.sleep(0.3)                                     # let the real arm settle
         real_q = self.joints_now()
         if real_q is None:
             self.get_logger().warn('No joint sensor data - cannot check the real gripper height')
@@ -418,7 +419,7 @@ class CameraPick(Node, DirectArm):
         self.down = self.descent()
         self.get_logger().info(f'  lowering {self.down * 100:.1f} cm: fingertips end '
                                f'{self.grip_h * 100:.1f} cm above the surface')
-        return self.move_straight(dz=-self.down, margin=DOWN_MARGIN, speed=0.03)
+        return self.move_straight(dz=-self.down, margin=DOWN_MARGIN, speed=DOWN_SPEED)
 
     def grasp(self):
         ok = self.gripper_to(self.closed)
@@ -431,7 +432,7 @@ class CameraPick(Node, DirectArm):
 
     def lift(self):
         # the held object still touches the surface at the start: check only the arm on the way up
-        return self.move_straight(dz=+self.down, margin=DOWN_MARGIN, skip=('held object',), speed=0.03)
+        return self.move_straight(dz=+self.down, margin=DOWN_MARGIN, skip=('held object',), speed=DOWN_SPEED)
 
     def release(self, width=None):
         ok = self.gripper_to(self.open_w if width is None else width)
@@ -507,10 +508,10 @@ class CameraPick(Node, DirectArm):
             steps += self.grasp_steps() + [
                 ('Holding (2 s)',                 lambda: time.sleep(2.0) or True),
                 ('Putting it back down',          lambda: self.move_straight(
-                    dz=-(self.down - PUT_BACK_GAP), margin=DOWN_MARGIN, skip=('held object',), speed=0.03)),
+                    dz=-(self.down - PUT_BACK_GAP), margin=DOWN_MARGIN, skip=('held object',), speed=DOWN_SPEED)),
                 ('Releasing',                     self.release),
                 ('Straight up',                   lambda: self.move_straight(
-                    dz=+(self.down - PUT_BACK_GAP), margin=DOWN_MARGIN, speed=0.03)),
+                    dz=+(self.down - PUT_BACK_GAP), margin=DOWN_MARGIN, speed=DOWN_SPEED)),
             ]
         steps += self.leave_steps() + [('Back home', lambda: self.arm_to(HOME))]
         self.run_steps(steps)
