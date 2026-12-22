@@ -13,17 +13,17 @@ board_b:
     - {id: 1, x: +0.0400, y: +0.0400}
     - {id: 2, x: -0.0400, y: -0.0400}
     - {id: 3, x: +0.0400, y: -0.0400}
-  # Where board B's orange cross is, measured in the lab on 04.12.2026 (front-right corner of
-  # the arm's board). yaw_deg = which way its x arrow (page right, ID 0 -> ID 1) points:
+  # Where board B's orange cross is: measured 04.12.2026, moved 21.12.2026 to the front-LEFT of the
+  # arm's board (the arm hid half of it on the right; objects lie on the left). yaw_deg = which way its x arrow (page right, ID 0 -> ID 1) points:
   # 0 = arm forward. Seen from behind the arm: front row ID 1 (left), ID 3 (right),
   # back row ID 0 (left), ID 2 (right).
   # z = height of board B's top above the arm's board (paper taped directly on the wood: 0).
-  position_in_arm_frame: {x: 0.200, y: -0.090, z: 0.0, yaw_deg: 0.0}
+  position_in_arm_frame: {x: 0.200, y: 0.090, z: 0.0, yaw_deg: 0.0}
 
 # ---- Tag A: on top of the object --------------------------------------------------------
 tag_a:
   id: 10
-  tag_size: 0.0500      # black square edge - MEASURE it (50 mm recommended, 40 mm works too)
+  tag_size: 0.0300      # black square edge - MEASURE it. Universal tag A: 30 mm (25 mm for narrow tops)
   # Height of tag A above the surface the object stands on = object height + card.
   # Spirit level (rod_pick.py: ROD_HEIGHT 0.047) standing on its edge + ~1 mm card:
   height_above_surface: 0.048

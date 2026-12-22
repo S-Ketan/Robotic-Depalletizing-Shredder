@@ -27,8 +27,8 @@ BOARD_GAP = 20.0                         # white space between neighbouring tags
 
 # Tag A: on the object
 OBJECT_ID = 10
-OBJECT_TAG = 50.0                        # main size (mm) - recommended for the lab camera distance
-OBJECT_TAG_SMALL = 40.0                  # smaller alternative (mm)
+OBJECT_TAG = 30.0                        # universal tag A (mm): fits on top of most objects
+OBJECT_TAG_SMALL = 25.0                  # for objects with a narrow top (mm)
 GRIP_OFFSET = 100                        # tag centre -> object's middle (mm), must match grip_offset
 
 OUT = sys.argv[sys.argv.index('--out') + 1] if '--out' in sys.argv else os.getcwd()
@@ -151,25 +151,26 @@ def main():
     c.setFont('Helvetica-Bold', 14)
     c.drawString(20 * mm, (H - 20) * mm, f'Tag A - on the object (tag36h11, ID {OBJECT_ID})')
     text_block(c, 20, H - 28, [
-        'Use ONE of these two tags (same ID - never put both in front of the camera at the same time).',
-        'Glue it on a small stiff card and fix the card FLAT on top of the object, NOT in the middle:',
-        f'its arrow points to one END of the object, the tag centre {GRIP_OFFSET} mm from the object\'s middle',
-        '(the gripper closes on the middle - the card must not be there). Set grip_offset to match.',
+        'ONE universal tag for every object (same ID - never two in front of the camera at the same time).',
+        'Cut along the thin line (the white border is needed). Fix it FLAT on top of the object, anywhere,',
+        'arrow along the object\'s long side. The camera measures the object\'s width, length and height itself.',
+        'The tag incl. its white border must lie INSIDE the top face where the fingers close (middle of the object);',
+        'on a narrow long object (e.g. a spirit level) put it near one end instead.',
     ])
     for i, size in enumerate((OBJECT_TAG, OBJECT_TAG_SMALL)):
         bx = 45 + i * 85
         by = H - 110
-        m = 2 * size / 8.0
+        m = size / 8.0                       # one tag module of white border: the minimum to be detected
         cut_box(c, bx - m, by - m, size + 2 * m, size + 2 * m)
         draw_tag(c, OBJECT_ID, bx, by, size)
-        arrow(c, bx + size / 2, by + size + 1.5, bx + size / 2, by + size + m - 1.5, '')
+        arrow(c, bx + size / 2, by + size + m + 1.0, bx + size / 2, by + size + m + 5.0, '')  # outside the cut line
         c.setFont('Helvetica', 7)
-        c.drawString((bx - m) * mm, (by + size + m + 1.5) * mm, 'arrow = top of tag: along the object\'s long side')
+        c.drawString((bx - m) * mm, (by + size + m + 6.5) * mm, 'arrow = top of tag: along the object\'s long side')
         c.setFont('Helvetica', 9)
         c.drawCentredString((bx + size / 2) * mm, (by - 2 * OBJECT_TAG / 8.0 - 6) * mm,
-                            f'{size:.0f} mm' + ('  (main)' if i == 0 else '  (narrow objects)'))
+                            f'{size:.0f} mm  (card {size * 10 / 8:.1f} mm)' + ('  main' if i == 0 else '  narrow tops'))
     text_block(c, 20, H - 140, [
-        'After printing, measure the black square of the tag you use and write it down:',
+        'After printing, measure the black square of the tag you use and enter it as tag_a.tag_size:',
         '',
         '     tag A size used = ________ mm',
         '',

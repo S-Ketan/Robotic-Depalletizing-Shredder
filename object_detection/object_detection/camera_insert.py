@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The full task with the camera: pick the object WHERE THE CAMERA SEES IT, then tilt it
-and insert it into the shredder opening exactly like the team's rod_insert.py.
+"""The full task with the camera: pick the object WHERE THE CAMERA SEES IT (any size the
+camera measures), carry it to the shredder and drop it - the same motion for every object.
 
-  1. camera_pick part: face the object, go down to just above it, move over it, check the
-     fingers are across it, grasp, lift, come back to ABOVE_PICK height
-  2. rod_insert part (unchanged settings from pick_place/rod_insert.py): gripper forward,
-     turn to the shredder, tilt TILT_DEG, push PUSH along the object's axis, release, pull out, home
+  1. camera_pick part: open fully, go straight over the object, lower straight down, grasp, lift
+  2. carry: wrist straight, gripper forward so the object lies on the lower finger (gravity helps),
+     turn to the shredder, gripper down again as when picking, over the opening, open fully: drop
+  The shredder's position comes from pick_place/rod_insert.py (OPENING_X/Y/Z, EDGE_Y).
 
 AUTOMATIC mode (default): keeps watching the camera. While no object can be picked (none
 seen, too far, wrong angle, across the board edge) the arm does NOT move and the terminal
@@ -37,7 +37,7 @@ from pick_place.rod_insert import (RodInsert, EDGE_Y, SHOW_SHREDDER, TURNED, TUR
                                    PUSH, PUSH_VEC, TILT_DEG, OPENING_X, OPENING_Y, OPENING_Z)
 from pick_place.rod_tilt import FORWARD
 
-from object_detection.camera_pick import CameraPick, run_node, wrap90
+from object_detection.camera_pick import CameraPick, run_node, wrap90, MAX_OPEN
 
 STILL = 2.0        # s the object must lie still (hands away) before the arm starts
 WARN = 3.0         # s between the "starting" announcement and the first move (time to step back)
@@ -64,19 +64,70 @@ class CameraInsert(CameraPick, RodInsert):
         self.drop_rod()          # clean up leftovers from an earlier run
 
     def insert_steps(self, above):
-        dx, dy, dz = PUSH_VEC
+        """ONE motion for every object, whatever its size (human-like carrying):
+          pick with the gripper pointing down (as before), lift,
+          turn the wrist so the fingers close along the line from the base (joint 6 straight),
+          turn the gripper FORWARD: the fingers then close top/bottom and the object lies ON the
+          lower finger - gravity helps the grip, heavy objects don't slip,
+          carry it to the shredder (base turns),
+          gripper pointing DOWN again as when picking, straight over the opening, open fully: clean drop."""
+        phi_open = math.atan2(OPENING_Y, OPENING_X)
+        carry = lambda phi: [phi] + list(FORWARD[1:5]) + [rp.J6]
+        down = lambda phi: [phi] + list(rp.ABOVE_PICK[1:5]) + [rp.J6]
         return self.approach_steps(above) + self.grasp_steps() + self.leave_steps() + [
-            # --- align with the opening (same as rod_insert) ---
-            ('Turning gripper forward, lifting',   lambda: self.arm_to(FORWARD)),
-            ('Turning to the shredder',            lambda: self.arm_to(TURNED)),
-            (f'Tilting {TILT_DEG:.0f}°',           lambda: self.arm_to(TURNED_TILTED)),
-            # --- insert (same as rod_insert) ---
-            (f'Inserting {PUSH*100:.0f} cm',       lambda: self.move_straight(dx=dx, dy=dy, dz=dz)),
-            ('Releasing',                          lambda: self.gripper_to(rp.OPEN)),
-            ('Object dropped',                     self.drop_rod),
-            ('Pulling gripper out',                lambda: self.move_straight(dx=-dx, dy=-dy, dz=-dz)),
+            ('Turning the wrist straight (fingers along the line from the base)', self.wrist_straight),
+            ('Gripper forward - the object rests on the lower finger',
+                                                   lambda: self.arm_to(carry(self.current_joints()[0]))),
+            ('Carrying it to the shredder',        lambda: self.arm_to(carry(phi_open))),
+            ('Gripper down again, as when picking', lambda: self.arm_to(down(phi_open))),
+            ('Moving over the opening',            self.over_opening),
+            (f'Releasing (opening fully, {MAX_OPEN * 100:.0f} cm)', lambda: self.gripper_to(MAX_OPEN)),
+            ('Object dropped',                     lambda: time.sleep(1.0) or self.drop_rod()),
             ('Back home',                          lambda: self.arm_to(rp.HOME)),
         ]
+
+    def wrist_straight(self):
+        """Joint 6 back to straight (rp.J6) while holding the object above its spot, so that pointing
+        the gripper forward puts the fingers top and bottom."""
+        j = self.current_joints()
+        if j is None:
+            self.get_logger().error('No joint sensor data')
+            return False
+        if abs(j[5] - rp.J6) < 0.02:
+            return True
+        j[5] = rp.J6
+        return self.arm_to(j)
+
+    def current_joints(self):
+        """The arm's 6 joint values now (real sensors), or None."""
+        fb = self.joints_fb
+        if fb is None:
+            return None
+        pos = dict(zip(fb.name, fb.position))
+        try:
+            return [pos[f'joint{i}'] for i in range(1, 7)]
+        except KeyError:
+            return None
+
+    def turn_to_shredder(self):
+        """Only joint 1 turns: same height, gripper still pointing down, now facing the opening."""
+        j = self.current_joints()
+        if j is None:
+            self.get_logger().error('No joint sensor data - cannot turn to the shredder')
+            return False
+        j[0] = math.atan2(OPENING_Y, OPENING_X)
+        return self.arm_to(j)
+
+    def over_opening(self):
+        """Straight line (same height) to above the opening's centre; if the arm can't get all the way
+        there it drops from where it is (still over the shredder side)."""
+        cur = self.gripper_pose().position
+        res = self.plan_line([(OPENING_X, OPENING_Y, cur.z)])
+        if res.fraction >= 0.99:
+            return self.run_path(res)
+        self.get_logger().warn(f'Cannot move exactly over the opening ({res.fraction * 100:.0f} %) - '
+                               f'dropping {math.hypot(OPENING_X - cur.x, OPENING_Y - cur.y) * 100:.1f} cm from its centre')
+        return True
 
     # -- one object ---------------------------------------------------------
     def run_insert(self):
